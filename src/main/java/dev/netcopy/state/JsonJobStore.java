@@ -1,0 +1,199 @@
+package dev.netcopy.state;
+
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.stream.Stream;
+
+/**
+ * JSON-on-disk implementation of {@link JobStore}.
+ *
+ * <p>Layout: {@code <stateDir>/jobs/<id>.json} (one file per job). Each
+ * {@link #save(JobState)} performs a full rewrite of that single file via
+ * tmp+rename so a crash mid-write either leaves the previous version intact
+ * or replaces it atomically.
+ *
+ * <p>This class is the only callsite of {@link Files#move(Path, Path,
+ * java.nio.file.CopyOption...)} with {@code REPLACE_EXISTING} in the
+ * {@code state} package; it is whitelisted in the ArchUnit no-delete/no-move
+ * gate alongside {@code SafeFileOps} and {@code FileFinalizer}.
+ */
+public final class JsonJobStore implements JobStore {
+
+    private static final String SUFFIX = ".json";
+    private static final String TMP_SUFFIX = ".json.tmp";
+
+    private final Path jobsDir;
+    private final ObjectMapper mapper;
+
+    public JsonJobStore(Path stateDir) {
+        Objects.requireNonNull(stateDir, "stateDir");
+        this.jobsDir = stateDir.resolve("jobs");
+        this.mapper = new ObjectMapper()
+            .enable(SerializationFeature.INDENT_OUTPUT)
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        ensureJobsDir();
+    }
+
+    @Override
+    public String create(JobState job) {
+        Objects.requireNonNull(job, "job");
+        String id = (job.id() == null || job.id().isBlank())
+            ? UUID.randomUUID().toString()
+            : job.id();
+        JobState withId = job.id() != null && !job.id().isBlank()
+            ? job
+            : new JobState(
+                id,
+                job.direction(),
+                job.peerUrl(),
+                job.peerTcpPort(),
+                job.protocol(),
+                job.manifestJson(),
+                job.targetRootIdx(),
+                job.targetSubdir(),
+                job.conflictPolicy(),
+                job.fileParallelism(),
+                job.chunksPerFile(),
+                job.state(),
+                job.createdAt(),
+                job.updatedAt(),
+                job.completedAt(),
+                job.totalDurationMs(),
+                job.avgThroughputBps()
+            );
+        writeAtomic(withId);
+        return id;
+    }
+
+    @Override
+    public Optional<JobState> load(String id) {
+        Objects.requireNonNull(id, "id");
+        Path file = jobsDir.resolve(id + SUFFIX);
+        if (!Files.isRegularFile(file)) {
+            return Optional.empty();
+        }
+        try {
+            byte[] bytes = Files.readAllBytes(file);
+            return Optional.of(mapper.readValue(bytes, JobState.class));
+        } catch (NoSuchFileException nsfe) {
+            return Optional.empty();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to load job " + id, e);
+        }
+    }
+
+    @Override
+    public void save(JobState job) {
+        Objects.requireNonNull(job, "job");
+        if (job.id() == null || job.id().isBlank()) {
+            throw new IllegalArgumentException("save requires a non-blank id; use create() for new jobs");
+        }
+        writeAtomic(job);
+    }
+
+    @Override
+    public List<JobState> listAll() {
+        ensureJobsDir();
+        List<JobState> result = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(jobsDir)) {
+            stream
+                .filter(Files::isRegularFile)
+                .filter(p -> p.getFileName().toString().endsWith(SUFFIX))
+                .filter(p -> !p.getFileName().toString().endsWith(TMP_SUFFIX))
+                .forEach(p -> loadFile(p).ifPresent(result::add));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to list jobs in " + jobsDir, e);
+        }
+        return result;
+    }
+
+    @Override
+    public void delete(String id) {
+        Objects.requireNonNull(id, "id");
+        Path file = jobsDir.resolve(id + SUFFIX);
+        try {
+            Files.delete(file);
+        } catch (NoSuchFileException ignored) {
+            // already gone — idempotent
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to delete job state " + id, e);
+        }
+    }
+
+    // -- internals -----------------------------------------------------------
+
+    private Optional<JobState> loadFile(Path file) {
+        try {
+            byte[] bytes = Files.readAllBytes(file);
+            return Optional.of(mapper.readValue(bytes, JobState.class));
+        } catch (IOException e) {
+            // Skip unreadable/corrupt entries rather than failing listAll().
+            return Optional.empty();
+        }
+    }
+
+    private void writeAtomic(JobState job) {
+        ensureJobsDir();
+        Path finalPath = jobsDir.resolve(job.id() + SUFFIX);
+        Path tmpPath = jobsDir.resolve(job.id() + TMP_SUFFIX);
+        byte[] bytes;
+        try {
+            bytes = mapper.writeValueAsBytes(job);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to serialize job " + job.id(), e);
+        }
+        try {
+            Files.write(
+                tmpPath,
+                bytes,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE
+            );
+            try {
+                Files.move(
+                    tmpPath,
+                    finalPath,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                );
+            } catch (AtomicMoveNotSupportedException atomicNotSupported) {
+                // Some filesystems (notably older Windows network shares) reject
+                // ATOMIC_MOVE + REPLACE_EXISTING together. Fall back to a plain
+                // replace; we are still the single writer of this file.
+                Files.move(tmpPath, finalPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            // Best-effort cleanup of the leftover tmp file; ignored on failure.
+            try {
+                Files.deleteIfExists(tmpPath);
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw new UncheckedIOException("Failed to write job state " + job.id(), e);
+        }
+    }
+
+    private void ensureJobsDir() {
+        try {
+            Files.createDirectories(jobsDir);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to create jobs dir " + jobsDir, e);
+        }
+    }
+}
