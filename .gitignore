@@ -1,0 +1,37 @@
+# build
+target/
+out/
+build/
+.gradle/
+
+# IDE
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.project
+.classpath
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+~$*
+
+# logs / crash dumps
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# runtime state — never committed
+state-dir/
+**/*.netcopy/
+
+# secrets (defense in depth — in normal flow these never exist)
+*.token
+.env
+.env.local
+
+# Claude Code / agent local state
+.claude/
