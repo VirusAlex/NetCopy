@@ -35,3 +35,8 @@ state-dir/
 
 # Claude Code / agent local state
 .claude/
+
+# Per-task git worktrees used during parallel agent development.
+# Each worktree is its own git workspace on a feature branch — no need to
+# include it in the main checkout. Cleaned up by the team-lead after merge.
+.worktrees/
