@@ -21,8 +21,30 @@ NetCopy is **not**:
 
 ## Quick start
 
-On both Debian hosts (call them `deb1` and `deb2`), install JDK 25 and copy
-the shaded JAR.
+You have two equivalent ways to run NetCopy on each Debian host: a Docker
+container (recommended — no JDK install) or a plain JAR.
+
+### Docker (no JDK required)
+
+```bash
+docker run -d --name netcopy \
+    -p 7777:7777 -p 7778:7778 \
+    -v /srv/share:/share:ro \
+    -v /srv/incoming:/incoming \
+    -v netcopy-state:/var/lib/netcopy \
+    ghcr.io/virusalex/netcopy:latest
+docker logs netcopy | head            # grab the auto-generated token
+```
+
+The image always serves the host paths mounted at `/share` (read-only,
+exposed to the peer) and `/incoming` (the destination for incoming files).
+`/var/lib/netcopy` holds resume state and should be a named volume or a
+host path so it survives container restarts.
+
+To pin a specific version, use `ghcr.io/virusalex/netcopy:0.1.0` (or
+`:main` for the rolling pre-release built from the latest `main` commit).
+
+### Plain JAR (needs JDK 25)
 
 ```bash
 sudo apt-get install -y openjdk-25-jre-headless
@@ -229,6 +251,63 @@ in-JVM scenarios) live behind the `integration` profile:
 ```bash
 ./mvnw -B -Pintegration verify
 ```
+
+## Downloads
+
+Two distribution channels, both populated by the same release workflow:
+
+**Container images** on
+[ghcr.io/virusalex/netcopy](https://github.com/VirusAlex/NetCopy/pkgs/container/netcopy):
+
+| Tag | When updated |
+|---|---|
+| `latest` | Highest tagged stable release (`vX.Y.Z`), once 1.x ships. |
+| `<version>` (e.g. `0.1.0`) | Pinned to that tag, never overwritten. |
+| `main` | Rolling — overwritten by every push to `main`. Pre-release. |
+
+**Plain jars** on
+[GitHub Releases](https://github.com/VirusAlex/NetCopy/releases):
+
+- Stable tag releases attach `netcopy-<version>.jar`.
+- The rolling `Main snapshot` release attaches the latest `main` build's jar
+  (also overwritten on every push). Useful if you want a JAR but don't want
+  to wait for a tag.
+
+There are no Maven Central artifacts; NetCopy is a daemon, not a library.
+
+## Releasing
+
+Cutting a release is a one-step process driven by a git tag.
+
+```bash
+# 1. Bump CHANGELOG / docs as needed, commit on main.
+# 2. Tag the commit. The tag name drives both the GitHub Release version
+#    AND the docker image version.
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+GitHub Actions then runs `.github/workflows/release.yml`:
+
+1. Sets the pom version to the tag (`v0.1.0` → `0.1.0`).
+2. Runs `./mvnw -B verify` (full test suite + shaded jar).
+3. Renames `target/netcopy.jar` → `release/netcopy-0.1.0.jar`.
+4. Builds and pushes a Docker image to GHCR:
+   `ghcr.io/virusalex/netcopy:0.1.0` and `:latest` (latest only when the
+   version is not 0.x).
+5. Creates a GitHub Release titled "NetCopy 0.1.0" with auto-generated
+   notes (commits since the previous tag) and the jar attached. `0.x`
+   releases are flagged as pre-release by default.
+
+The same workflow also fires on every push to `main`, but as a *snapshot*
+build: it pushes `ghcr.io/virusalex/netcopy:main` and rewrites the rolling
+`Main snapshot` Release on GitHub. No tag bump needed; the previous
+snapshot's tag is deleted and recreated each time.
+
+Tags must be `v<semver>`; anything else only triggers the snapshot path.
+To delete a botched stable release, remove the tag
+(`git push --delete origin v0.1.0`) **and** delete the Release in the
+GitHub UI before re-tagging.
 
 ## Project layout
 
