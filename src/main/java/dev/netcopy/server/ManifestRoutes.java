@@ -69,6 +69,65 @@ public final class ManifestRoutes {
 
         ManifestPlanner planner = new ManifestPlanner(resolver);
         app.post("/api/manifest", ctx -> handle(ctx, resolver, planner, registry, defaultPlanConfig));
+        app.post("/api/manifest/register", ctx -> handleRegister(ctx, resolver, registry));
+    }
+
+    /**
+     * Re-registers a previously-issued manifest by its full JSON. The pulling side calls this
+     * at the start of every {@code Puller.run} so a source-side restart that wiped the
+     * in-memory {@link ManifestRegistry} doesn't leave its cached job unable to resume —
+     * without this, every {@code REQUEST} frame would come back {@code manifest not found}.
+     *
+     * <p>Security: the endpoint refuses to accept any entry whose {@code relPath} does not
+     * resolve under the sender-side shared root identified by {@code rootIdx}. That keeps the
+     * authenticated-but-malicious-client path from registering a manifest pointing at
+     * {@code /etc/passwd} and then immediately fetching it via {@code /api/blob}.
+     *
+     * <p>Idempotent: re-registering the same {@code manifestId} just overwrites the entry.
+     */
+    private static void handleRegister(Context ctx,
+                                       PathResolver resolver,
+                                       ManifestRegistry registry) {
+        String body = ctx.body();
+        if (body == null || body.isBlank()) {
+            badRequest(ctx, "empty request body");
+            return;
+        }
+        Manifest manifest;
+        try {
+            manifest = MAPPER.readValue(body, Manifest.class);
+        } catch (Exception ex) {
+            badRequest(ctx, "malformed manifest JSON: " + ex.getMessage());
+            return;
+        }
+        if (manifest == null || manifest.manifestId() == null) {
+            badRequest(ctx, "manifest missing manifestId");
+            return;
+        }
+        int rootIdx = manifest.rootIdx();
+        if (rootIdx < 0 || rootIdx >= resolver.sharedRoots().size()) {
+            badRequest(ctx, "rootIdx out of range: " + rootIdx);
+            return;
+        }
+        java.nio.file.Path sharedRoot = resolver.sharedRoot(rootIdx);
+        // Path-traversal guard: every entry's relPath must resolve under the sharedRoot.
+        // PathResolver.resolve throws SecurityException on traversal — we surface that as 400.
+        if (manifest.entries() != null) {
+            for (Manifest.Entry e : manifest.entries()) {
+                String rel = e.relPath();
+                if (rel == null) continue;
+                try {
+                    resolver.resolve(sharedRoot, rel);
+                } catch (SecurityException | IllegalArgumentException sec) {
+                    badRequest(ctx, "entry rejected: " + rel + " — " + sec.getMessage());
+                    return;
+                }
+            }
+        }
+        registry.store(manifest);
+        log.info("manifest re-registered: {} ({} entries, {} bytes)",
+                 manifest.manifestId(), manifest.totalFiles(), manifest.totalBytes());
+        ctx.status(HttpStatus.NO_CONTENT);
     }
 
     private static void handle(Context ctx,
