@@ -60,6 +60,25 @@ public final class RelayRoutes {
 
     private static final String X_TOKEN_HEADER = "X-NetCopy-Token";
 
+    /**
+     * Lazily-built singleton {@link HttpClient}. Pre-v0.4.0 the handler created a fresh
+     * HttpClient per request — JDK 21+ keeps two background selector threads alive per client
+     * until shutdown(), so under sustained relay traffic the JVM accumulated thread per
+     * request × 2 until GC reclaimed them. One shared client serves the whole process.
+     */
+    private static final java.util.concurrent.atomic.AtomicReference<HttpClient> SHARED_CLIENT =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    private static HttpClient sharedClient() {
+        HttpClient existing = SHARED_CLIENT.get();
+        if (existing != null) return existing;
+        HttpClient created = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(HTTP_TIMEOUT)
+            .build();
+        return SHARED_CLIENT.compareAndSet(null, created) ? created : SHARED_CLIENT.get();
+    }
+
     private RelayRoutes() {}
 
     /** Wires {@code POST /api/relay/push} onto {@code app}. */
@@ -112,10 +131,7 @@ public final class RelayRoutes {
             return;
         }
 
-        HttpClient client = HttpClient.newBuilder()
-            .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(HTTP_TIMEOUT)
-            .build();
+        HttpClient client = sharedClient();
         HttpRequest req = HttpRequest.newBuilder(peerEndpoint)
             .timeout(HTTP_TIMEOUT)
             .header("Content-Type", "application/json")

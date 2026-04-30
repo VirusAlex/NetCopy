@@ -74,6 +74,15 @@ final class TcpConnectionHandler {
      *  read the real digest from the trailing {@link Frame.DataEndV2}. */
     private static final byte[] ZERO_HASH = new byte[16];
 
+    /**
+     * Wall-clock deadline for an unauthenticated client to deliver its HELLO frame. A
+     * Slowloris-style attacker that opens TCP and sends a single byte (or nothing) would
+     * otherwise hold a virtual thread + an FD indefinitely. SocketChannel in blocking mode
+     * doesn't honour SO_TIMEOUT (that's a Socket-level facility), so we implement the deadline
+     * as a watchdog that force-closes the channel if HELLO hasn't completed in time.
+     */
+    private static final long HELLO_TIMEOUT_MS = 30_000L;
+
     private final TokenGate tokens;
     private final PathResolver resolver;
     private final Function<UUID, Optional<Manifest>> manifests;
@@ -101,17 +110,40 @@ final class TcpConnectionHandler {
      * {@code client} when this method returns.
      */
     void handle(SocketChannel client) {
+        // Watchdog: force-close the channel if HELLO doesn't arrive within HELLO_TIMEOUT_MS.
+        // A virtual thread is the cheapest possible timer here (~kilobytes of stack, no
+        // shared scheduler state). The handshakeDone flag is checked when the watchdog
+        // wakes up — if HELLO already succeeded, the close is skipped.
+        final java.util.concurrent.atomic.AtomicBoolean handshakeDone =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread watchdog = Thread.ofVirtual().name("tcp-hello-watchdog").start(() -> {
+            try {
+                Thread.sleep(HELLO_TIMEOUT_MS);
+            } catch (InterruptedException ie) {
+                return;
+            }
+            if (!handshakeDone.get() && client.isOpen()) {
+                log.warn("handshake: timing out client {} after {}ms — no HELLO seen",
+                         remoteOf(client), HELLO_TIMEOUT_MS);
+                try { client.close(); } catch (IOException ignored) { /* swallow */ }
+            }
+        });
         try {
             byte negotiatedVer = performHandshake(client);
+            handshakeDone.set(true);
+            watchdog.interrupt();
             if (negotiatedVer < 0) {
                 return;
             }
             mainLoop(client, negotiatedVer);
         } catch (ClosedChannelException e) {
-            // Expected on shutdown / client disconnect.
+            // Expected on shutdown / client disconnect / HELLO watchdog firing.
             log.debug("connection closed", e);
         } catch (IOException e) {
             log.debug("connection IO error", e);
+        } finally {
+            handshakeDone.set(true);
+            watchdog.interrupt();
         }
     }
 

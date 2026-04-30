@@ -161,6 +161,15 @@ public final class ProgressWebSocket {
      *  ConcurrentHashMap forbids null keys, so we map the wildcard to this constant. */
     private static final String WILDCARD_KEY = "*";
 
+    /**
+     * Hard per-session cap on the number of distinct transferIds (incl. the wildcard) that a
+     * single WebSocket session may subscribe to. Prevents an authenticated client from creating
+     * 2^31 left-over ProgressBus subscriptions and OOM-ing the server. The UI in practice ever
+     * holds either one wildcard sub or a handful of transfer-specific subs, so 256 is well
+     * above honest use.
+     */
+    private static final int MAX_SUBS_PER_SESSION = 256;
+
     private static void doSubscribe(WsContext ctx, ProgressBus bus, String transferId) {
         Map<String, AutoCloseable> subs = subsOf(ctx);
         if (subs == null) {
@@ -170,6 +179,11 @@ public final class ProgressWebSocket {
         String key = (transferId == null) ? WILDCARD_KEY : transferId;
         // Idempotent: a second Subscribe for the same transferId is a no-op.
         if (subs.containsKey(key)) {
+            return;
+        }
+        if (subs.size() >= MAX_SUBS_PER_SESSION) {
+            log.warn("ws: dropping Subscribe(transferId={}) on session {} — subscription cap {} reached",
+                     transferId, ctx.sessionId(), MAX_SUBS_PER_SESSION);
             return;
         }
         AutoCloseable subscription = bus.subscribe(transferId, ev -> deliver(ctx, ev));

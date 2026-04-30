@@ -7,15 +7,22 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
@@ -36,6 +43,28 @@ public final class JsonJobStore implements JobStore {
 
     private static final String SUFFIX = ".json";
     private static final String TMP_SUFFIX = ".json.tmp";
+
+    /** {@code rwx------} for the jobs directory on POSIX filesystems. Job-state files contain
+     *  the full manifest (absolute paths, file sizes, mtimes); on multi-user hosts other local
+     *  users should not be able to read what NetCopy is currently transferring. No-op on
+     *  Windows (the FS doesn't support PosixFileAttributeView). */
+    private static final Set<PosixFilePermission> DIR_PERMS = EnumSet.of(
+        PosixFilePermission.OWNER_READ,
+        PosixFilePermission.OWNER_WRITE,
+        PosixFilePermission.OWNER_EXECUTE);
+
+    /** {@code rw-------} for the per-job JSON files. Same rationale as DIR_PERMS. */
+    private static final Set<PosixFilePermission> FILE_PERMS = EnumSet.of(
+        PosixFilePermission.OWNER_READ,
+        PosixFilePermission.OWNER_WRITE);
+
+    /** Whether the JVM's default filesystem supports POSIX permissions (Linux, macOS = yes;
+     *  Windows = no). Computed once at class init. */
+    private static final boolean POSIX_FS;
+    static {
+        FileSystem fs = FileSystems.getDefault();
+        POSIX_FS = fs.supportedFileAttributeViews().contains("posix");
+    }
 
     private final Path jobsDir;
     private final ObjectMapper mapper;
@@ -165,6 +194,14 @@ public final class JsonJobStore implements JobStore {
                 StandardOpenOption.TRUNCATE_EXISTING,
                 StandardOpenOption.WRITE
             );
+            // Tighten perms on the tmp file before the rename — perms move with it. On
+            // Windows POSIX_FS is false and this is a no-op (the FS uses ACLs). Best-effort:
+            // a permission failure here doesn't block the write.
+            if (POSIX_FS) {
+                try {
+                    Files.setPosixFilePermissions(tmpPath, FILE_PERMS);
+                } catch (IOException ignored) { /* best-effort; default umask survives */ }
+            }
             try {
                 Files.move(
                     tmpPath,
@@ -191,7 +228,19 @@ public final class JsonJobStore implements JobStore {
 
     private void ensureJobsDir() {
         try {
-            Files.createDirectories(jobsDir);
+            if (POSIX_FS) {
+                FileAttribute<Set<PosixFilePermission>> attr =
+                    PosixFilePermissions.asFileAttribute(DIR_PERMS);
+                Files.createDirectories(jobsDir, attr);
+                // createDirectories applies the attr only to dirs it CREATES — if the dir
+                // exists already (left over from a previous run with default perms) we
+                // tighten it now. Best-effort.
+                try {
+                    Files.setPosixFilePermissions(jobsDir, DIR_PERMS);
+                } catch (IOException ignored) { /* best-effort */ }
+            } else {
+                Files.createDirectories(jobsDir);
+            }
         } catch (java.nio.file.AccessDeniedException e) {
             // The most common cause when running with --user "$(id -u):$(id -g)" against a
             // named Docker volume: the volume's mount point was created as root by Docker

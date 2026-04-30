@@ -59,6 +59,17 @@ public final class BlobTcpServer implements AutoCloseable {
     private volatile boolean running;
     private volatile int boundPort = -1;
 
+    /**
+     * Hard cap on concurrent active connections. Prevents an attacker from opening N FDs
+     * worth of idle (or HELLO-incomplete) sockets and starving the server of file
+     * descriptors. The HELLO timeout in TcpConnectionHandler caps how long an
+     * unauthenticated socket can hold a slot; this is the global ceiling. 1024 is a
+     * comfortable headroom over realistic peer-pull traffic (a single peer typically
+     * opens chunksPerFile=8 sockets per active file, so 1024 supports ~128 in-flight
+     * files concurrently — far above any sensible workload).
+     */
+    public static final int MAX_CONCURRENT_CONNECTIONS = 1024;
+
     /** Live connection threads — used to interrupt them on {@link #close()}. */
     private final ConcurrentHashMap<Thread, Boolean> connectionThreads = new ConcurrentHashMap<>();
 
@@ -202,6 +213,15 @@ public final class BlobTcpServer implements AutoCloseable {
             try {
                 remote = String.valueOf(client.getRemoteAddress());
             } catch (IOException ignored) { /* best-effort */ }
+            // Cap concurrent connections — close incoming over the limit immediately.
+            // Done after accept so the kernel SYN queue doesn't back up; dropping at
+            // the application layer is fine for a soft cap.
+            if (connectionThreads.size() >= MAX_CONCURRENT_CONNECTIONS) {
+                log.warn("blob-tcp rejecting accept from {} — at MAX_CONCURRENT_CONNECTIONS={}",
+                         remote, MAX_CONCURRENT_CONNECTIONS);
+                try { client.close(); } catch (IOException ignored) { /* swallow */ }
+                continue;
+            }
             log.info("blob-tcp accept from {}", remote);
             String remoteFinal = remote;
             Thread.ofVirtual()
