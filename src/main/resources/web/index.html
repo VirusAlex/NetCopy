@@ -325,7 +325,17 @@
                         </span>
                         <span class="transfer-actions">
                             <button class="btn small" x-show="t.state === 'running'" @click="pause(t)">Pause</button>
-                            <button class="btn small" x-show="t.state === 'paused'"  @click="resume(t)">Resume</button>
+                            <!--
+                                Resume covers paused / cancelled / failed because all three are
+                                non-terminal-COMPLETED states with a usable sidecar still on disk.
+                                Cancelled-by-shutdown looks the same as paused from the
+                                file-system's point of view (sidecar + chunks.bitmap intact),
+                                and failed transfers are often retryable. The user can still
+                                Cancel them explicitly to make the lifecycle terminal.
+                            -->
+                            <button class="btn small"
+                                    x-show="t.state === 'paused' || t.state === 'cancelled' || t.state === 'failed'"
+                                    @click="resume(t)">Resume</button>
                             <button class="btn small danger" x-show="t.state !== 'completed' && t.state !== 'cancelled' && t.state !== 'failed'"
                                     @click="cancel(t)">Cancel</button>
                         </span>

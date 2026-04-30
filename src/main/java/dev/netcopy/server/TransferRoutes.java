@@ -174,7 +174,27 @@ public final class TransferRoutes {
 
     private static void resume(Context ctx, TransferEngine engine) {
         String id = ctx.pathParam("id");
-        engine.resume(id);
+        // The peer token isn't persisted in JobState (security), so after a JVM restart the
+        // engine has no way to authenticate to the source unless the UI hands the token back.
+        // Body is optional: an empty / absent body resumes with whatever the engine has in
+        // memory (works for same-JVM pause/resume; will 401 against source if the JVM was
+        // restarted in between).
+        String peerToken = null;
+        String body = ctx.body();
+        if (body != null && !body.isBlank()) {
+            try {
+                JsonNode root = MAPPER.readTree(body);
+                if (root != null && root.isObject()) {
+                    JsonNode tokNode = root.get("peerToken");
+                    if (tokNode != null && tokNode.isTextual()) {
+                        peerToken = tokNode.asText();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Treat unparseable body as missing token; the engine falls back to in-memory.
+            }
+        }
+        engine.resume(id, peerToken);
         ctx.status(HttpStatus.NO_CONTENT);
     }
 
