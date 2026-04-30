@@ -43,7 +43,9 @@ function dualBrowser() {
             direction: 'toPeer',     // 'toPeer' | 'toLocal'
             summary: '',
             sourceRootIdx: 0,        // backend-side shared idx (kind=shared)
-            sourcePaths: [],         // relative paths inside source root
+            sourceBaseSubdir: '',    // user's source-side breadcrumb (panel.path) — sent as
+                                     // manifest.baseSubdir so entry relPaths drop this prefix
+            sourcePaths: [],         // file/dir names relative to sourceBaseSubdir
             targetRootIdx: 0,        // index inside modal.targetRoots[]
             targetRoots: [],         // [{ kind:'receive', idx, name }, ...]
             targetSubdir: '',
@@ -130,6 +132,7 @@ function dualBrowser() {
             // Backend rootIdx is the shared-table index, not the
             // panel.roots[] index.
             this.modal.sourceRootIdx = srcRoot.idx;
+            this.modal.sourceBaseSubdir = src.path || '';
             this.modal.sourcePaths = src.selectedRelPaths();
             this.modal.summary = `${this.modal.sourcePaths.length} item(s) from ` +
                                  (srcRoot.name || 'root#' + srcRoot.idx) +
@@ -182,6 +185,7 @@ function dualBrowser() {
                 // 1. Build manifest on the source side.
                 const manifestReq = {
                     rootIdx: m.sourceRootIdx,
+                    baseSubdir: m.sourceBaseSubdir,
                     paths: m.sourcePaths,
                 };
                 const buildOnPeer = (m.direction === 'toLocal');
@@ -448,13 +452,15 @@ function makePanel(side) {
         },
 
         selectedRelPaths() {
-            // Manifest API expects relative paths from root. For dirs we
-            // append a trailing slash (T2 contract uses both
-            // "movies/big.mkv" and "docs/").
+            // Returns paths RELATIVE TO THE CURRENT PANEL BREADCRUMB (this.path), not to
+            // the shared root. The baseSubdir field on the manifest request carries the
+            // breadcrumb so the source side can re-glue the absolute path. The receiver
+            // writes files relative to the same baseless paths — dropping
+            // "Media/file.mkv" under /share/Media into /incoming/file.mkv instead of
+            // /incoming/Media/file.mkv (which is what users expect when they've explicitly
+            // navigated INTO Media before clicking Copy).
             return this.selection.map(s => {
-                const base = this.path ? (this.path + '/') : '';
-                const rel = base + s.name;
-                return s.type === 'dir' ? (rel.endsWith('/') ? rel : rel + '/') : rel;
+                return s.type === 'dir' ? (s.name + '/') : s.name;
             });
         },
     };

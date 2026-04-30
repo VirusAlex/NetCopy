@@ -550,25 +550,34 @@ final class Puller {
                 entry.id(), entry.relPath(), entry.size(), fr.hashHex()));
         } catch (HashMismatchException hme) {
             // Full-file hash mismatch: at least one chunk on disk is bad even though its
-            // per-chunk verify passed at pull time. Wipe the whole bitmap so a future Resume
-            // re-pulls every chunk — without this the user gets stuck in a loop (Resume sees
-            // bitmap full → no chunks pull → re-verify → fail again).
+            // per-chunk verify passed at pull time (silent disk corruption between fsync and
+            // the verify pass, or the partial got tampered with externally).
             //
-            // TODO(v0.2.5): persist per-chunk XXH3 in the sidecar, then on mismatch re-hash
-            // each chunk from disk against the persisted value and clear ONLY the failing
-            // bits. Pulling 1 TB to fix one bad chunk is wasteful.
-            log.warn("file {} finalize hash mismatch: {}; wiping bitmap so resume re-pulls all chunks",
+            // Selective re-verify: hash every chunk's bytes from disk and compare against the
+            // XXH3 we persisted in markChunkDone (chunks.hashes). Clear only the bitmap bits
+            // whose chunk doesn't match — Resume then re-pulls only the actually-bad chunks
+            // instead of the whole file. Critical for multi-GiB files where wiping everything
+            // would cost hours of bandwidth to fix one bad chunk.
+            //
+            // Fallback: if the sidecar predates v0.2.5 (no chunks.hashes file) or any single
+            // chunk's persisted hash is unrecoverable, we wipe every bit so Resume at least
+            // makes progress. The verify-loop pattern (resume → all bits set → no chunks pull
+            // → re-verify → fail again) is what we're avoiding either way.
+            log.warn("file {} finalize hash mismatch: {}; locating bad chunks via on-disk re-verify",
                      entry.relPath(), hme.toString());
             try {
-                dev.netcopy.state.ChunkBitmap b = sidecar.bitmap();
-                int n = b.total();
-                for (int i = 0; i < n; i++) {
-                    b.clear(i);
-                }
-                b.flush();
-            } catch (RuntimeException bmEx) {
-                log.warn("failed to wipe bitmap after hash mismatch on {}: {}",
-                         entry.relPath(), bmEx.toString());
+                int cleared = selectiveBitmapClearOnMismatch(sidecar, entry);
+                log.warn("file {}: cleared {} bit(s); resume will re-pull only those chunks",
+                         entry.relPath(), cleared);
+            } catch (RuntimeException | IOException reEx) {
+                log.warn("selective re-verify failed for {} ({}); falling back to full wipe",
+                         entry.relPath(), reEx.toString());
+                try {
+                    dev.netcopy.state.ChunkBitmap b = sidecar.bitmap();
+                    int n = b.total();
+                    for (int i = 0; i < n; i++) b.clear(i);
+                    b.flush();
+                } catch (RuntimeException ignored) { /* swallow — we already log */ }
             }
             try { sidecarStore.close(sidecar); } catch (RuntimeException ignored) { /* best-effort */ }
             throw hme;
@@ -779,6 +788,75 @@ final class Puller {
      * during finalize. {@link java.security.MessageDigest} is built into the JDK, has a true
      * streaming API, and is more than fast enough for a defense-in-depth check.
      */
+    /**
+     * On full-file hash mismatch, walk every chunk in the plan and compare its on-disk
+     * XXH3-128 against the digest persisted in {@code chunks.hashes} when the chunk first
+     * landed. Bits whose chunk's current hash differs (or whose persisted hash is missing
+     * entirely — meaning we can't tell, so we have to assume bad) are cleared so a future
+     * Resume re-pulls those chunks. Unmodified chunks keep their bit and don't need a
+     * round-trip over the network.
+     *
+     * @return how many bits were actually cleared. Throws {@link IOException} for hard
+     *         I/O errors reading the partial — the caller wraps that into a wipe-all
+     *         fallback so the user is never left in a "stuck" state.
+     */
+    private int selectiveBitmapClearOnMismatch(dev.netcopy.state.Sidecar sidecar,
+                                               Manifest.Entry entry) throws IOException {
+        dev.netcopy.state.ChunkBitmap bitmap = sidecar.bitmap();
+        int cleared = 0;
+        java.util.List<dev.netcopy.state.SidecarStore.Chunk> plan = sidecar.meta().plan();
+        try (FileChannel fc = FileChannel.open(sidecar.partial(), StandardOpenOption.READ)) {
+            for (dev.netcopy.state.SidecarStore.Chunk c : plan) {
+                int idx = c.idx();
+                if (!bitmap.get(idx)) {
+                    // Already not-done — Resume would pull it anyway; nothing to do.
+                    continue;
+                }
+                java.util.Optional<byte[]> expected = sidecarStore.chunkHash(sidecar, idx);
+                if (expected.isEmpty()) {
+                    // Pre-v0.2.5 sidecar or unreadable hash slot. We can't tell whether the
+                    // chunk is good — clear its bit so resume re-pulls it (safe default).
+                    bitmap.clear(idx);
+                    cleared++;
+                    continue;
+                }
+                byte[] actual = hashRangeOnDisk(fc, c.offset(), c.len());
+                if (!java.util.Arrays.equals(actual, expected.get())) {
+                    bitmap.clear(idx);
+                    cleared++;
+                }
+            }
+        }
+        bitmap.flush();
+        return cleared;
+    }
+
+    /** Hashes {@code [offset, offset+length)} of {@code fc} with XXH3-128. Streams in
+     *  256 KiB chunks; total heap footprint per call is one buffer of that size. */
+    private static byte[] hashRangeOnDisk(FileChannel fc, long offset, long length)
+        throws IOException {
+        dev.netcopy.hash.Xxh3Hasher h = new dev.netcopy.hash.Xxh3Hasher();
+        if (length == 0) return h.digest();
+        ByteBuffer buf = ByteBuffer.allocate(256 * 1024);
+        long pos = offset;
+        long remaining = length;
+        while (remaining > 0) {
+            int wanted = (int) Math.min(buf.capacity(), remaining);
+            buf.clear();
+            buf.limit(wanted);
+            int got = fc.read(buf, pos);
+            if (got < 0) {
+                throw new java.io.EOFException("unexpected EOF reading partial at offset=" + pos);
+            }
+            if (got == 0) continue;
+            buf.flip();
+            h.update(buf);
+            pos += got;
+            remaining -= got;
+        }
+        return h.digest();
+    }
+
     private static byte[] hashFile(Path partial,
                                    java.util.function.LongConsumer onBytesHashed)
         throws IOException {

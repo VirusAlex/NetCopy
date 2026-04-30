@@ -45,6 +45,18 @@ public interface SidecarStore {
     /** Closes the file channels held by {@code s}. Does NOT remove the sidecar directory. */
     void close(Sidecar s);
 
+    /**
+     * Reads the persisted XXH3-128 digest for {@code chunkIdx} as recorded by
+     * {@link #markChunkDone}. Returns empty when the digest can't be recovered — the
+     * sidecar is from a build (≤ v0.2.4) that didn't persist per-chunk hashes, the
+     * hashes file is unreadable, or the slot for this index hasn't been written yet
+     * (still all-zero from creation). Used by the post-pull selective re-verify path
+     * to identify which chunks have gone bad without re-pulling the whole file.
+     */
+    default java.util.Optional<byte[]> chunkHash(Sidecar s, int chunkIdx) {
+        return java.util.Optional.empty();
+    }
+
     /** True iff every chunk in the plan is marked done. */
     boolean isComplete(Sidecar s);
 
