@@ -547,6 +547,224 @@
                             (no files)
                         </div>
                     </div>
+
+                    <!--
+                        Performance / observability section. Three columns:
+                          1. Per-job ChunkMetrics from the receiver (TransferStatus.metrics).
+                          2. Local host metrics (CPU/RAM/disk/GC/topThreads + serve)
+                          3. Peer host metrics (mirror of #2 — empty if no peer connected)
+                        The wire-rate cell is the diagnostic punchline: it computes
+                        chunkBytes / wireTime.p50 → the actual measured wire bandwidth. If
+                        that's well below the link speed AND source CPU/disk are idle AND
+                        receiver fsync is fast → the network IS the bottleneck.
+                    -->
+                    <div class="detail-perf-head">
+                        <h4>Performance</h4>
+                        <span class="hint">live · refresh every 2 s</span>
+                    </div>
+                    <div class="detail-perf-grid">
+
+                        <!-- Per-job (chunk-level) -->
+                        <section class="perf-card">
+                            <h5>This transfer (chunks)</h5>
+                            <template x-if="$store.app.selectedTransfer().metrics">
+                                <div>
+                                    <div class="perf-row">
+                                        <span class="hint">Source latency</span>
+                                        <span x-text="fmtStats($store.app.selectedTransfer().metrics.sourceLatency)"></span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">Wire time / chunk</span>
+                                        <span x-text="fmtStats($store.app.selectedTransfer().metrics.wireTime)"></span>
+                                    </div>
+                                    <div class="perf-row punchline">
+                                        <span class="hint">Effective wire rate</span>
+                                        <strong x-text="fmtWireRate(
+                                            $store.app.selectedTransfer().metrics.wireTime,
+                                            $store.app.selectedTransfer().totalBytes /
+                                                Math.max(1, $store.app.selectedTransfer().totalFiles))"></strong>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">Persist (fsync)</span>
+                                        <span x-text="fmtStats($store.app.selectedTransfer().metrics.persistTime)"></span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">Pool acquire wait</span>
+                                        <span x-text="fmtStats($store.app.selectedTransfer().metrics.poolAcquireWait)"></span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">Chunks</span>
+                                        <span>
+                                            <span x-text="$store.app.selectedTransfer().metrics.succeeded"></span> done ·
+                                            <span x-text="$store.app.selectedTransfer().metrics.retried"></span> retried ·
+                                            <span x-text="$store.app.selectedTransfer().metrics.failed"></span> failed ·
+                                            <span x-text="$store.app.selectedTransfer().metrics.inFlight"></span> in flight
+                                        </span>
+                                    </div>
+                                </div>
+                            </template>
+                            <span class="hint" x-show="!$store.app.selectedTransfer().metrics">
+                                (only available while the transfer is running)
+                            </span>
+                        </section>
+
+                        <!-- Local host -->
+                        <section class="perf-card" x-data>
+                            <h5>Local (<span x-text="$store.app.hostname"></span>)</h5>
+                            <template x-if="$store.app.localMetrics">
+                                <div x-data="{ m: $store.app.localMetrics }">
+                                    <div class="perf-row">
+                                        <span class="hint">CPU</span>
+                                        <span>
+                                            process: <strong x-text="formatPct(m.host.cpu.processLoad)"></strong> ·
+                                            system: <strong x-text="formatPct(m.host.cpu.systemLoad)"></strong>
+                                            <template x-if="m.host.cpu.loadAverage != null">
+                                                <span> · load avg: <strong x-text="m.host.cpu.loadAverage.toFixed(2)"></strong></span>
+                                            </template>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">JVM heap</span>
+                                        <span>
+                                            <strong x-text="formatBytes(m.host.memory.heapUsed)"></strong>
+                                            /
+                                            <strong x-text="formatBytes(m.host.memory.heapMax || m.host.memory.heapCommitted)"></strong>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">System RAM free</span>
+                                        <span>
+                                            <strong x-text="formatBytes(m.host.memory.systemFree)"></strong>
+                                            /
+                                            <strong x-text="formatBytes(m.host.memory.systemTotal)"></strong>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve hash time</span>
+                                        <span x-text="m.serve ? fmtStats(m.serve.hashTime) : '—'"></span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve read time</span>
+                                        <span x-text="m.serve ? fmtStats(m.serve.readTime) : '—'"></span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve write time</span>
+                                        <span x-text="m.serve ? fmtStats(m.serve.writeTime) : '—'"></span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve totals</span>
+                                        <span x-show="m.serve">
+                                            <span x-text="m.serve ? m.serve.requestsServed : 0"></span> reqs ·
+                                            <span x-text="formatBytes(m.serve ? m.serve.bytesServed : 0)"></span>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">Disk free</span>
+                                        <span>
+                                            <template x-for="d in m.host.disk" :key="d.path">
+                                                <span class="disk-pill" :title="d.path">
+                                                    <span x-text="d.path"></span>:
+                                                    <strong x-text="formatBytes(d.usable)"></strong>
+                                                    <span x-show="d.total"> / <span x-text="formatBytes(d.total)"></span></span>
+                                                </span>
+                                            </template>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row" x-show="Array.isArray(m.host.topThreads) && m.host.topThreads.length">
+                                        <span class="hint">Top CPU threads</span>
+                                        <span>
+                                            <template x-for="t in (m.host.topThreads || []).slice(0, 5)" :key="t.name">
+                                                <span class="thread-pill">
+                                                    <span x-text="t.name"></span>
+                                                    (<span x-text="formatMs(t.cpuMs)"></span>)
+                                                </span>
+                                            </template>
+                                        </span>
+                                    </div>
+                                </div>
+                            </template>
+                            <span class="hint" x-show="!$store.app.localMetrics">loading…</span>
+                        </section>
+
+                        <!-- Peer host (only when peer is connected) -->
+                        <section class="perf-card" x-show="$store.app.peerOk">
+                            <h5>Peer (<span x-text="$store.app.peerHostname || '?'"></span>)</h5>
+                            <template x-if="$store.app.peerMetrics">
+                                <div x-data="{ m: $store.app.peerMetrics }">
+                                    <div class="perf-row">
+                                        <span class="hint">CPU</span>
+                                        <span>
+                                            process: <strong x-text="formatPct(m.host.cpu.processLoad)"></strong> ·
+                                            system: <strong x-text="formatPct(m.host.cpu.systemLoad)"></strong>
+                                            <template x-if="m.host.cpu.loadAverage != null">
+                                                <span> · load avg: <strong x-text="m.host.cpu.loadAverage.toFixed(2)"></strong></span>
+                                            </template>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">JVM heap</span>
+                                        <span>
+                                            <strong x-text="formatBytes(m.host.memory.heapUsed)"></strong>
+                                            /
+                                            <strong x-text="formatBytes(m.host.memory.heapMax || m.host.memory.heapCommitted)"></strong>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">System RAM free</span>
+                                        <span>
+                                            <strong x-text="formatBytes(m.host.memory.systemFree)"></strong>
+                                            /
+                                            <strong x-text="formatBytes(m.host.memory.systemTotal)"></strong>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve hash time</span>
+                                        <span x-text="m.serve ? fmtStats(m.serve.hashTime) : '—'"></span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve read time</span>
+                                        <span x-text="m.serve ? fmtStats(m.serve.readTime) : '—'"></span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve write time</span>
+                                        <span x-text="m.serve ? fmtStats(m.serve.writeTime) : '—'"></span>
+                                    </div>
+                                    <div class="perf-row" x-show="m.serve">
+                                        <span class="hint">Serve totals</span>
+                                        <span x-show="m.serve">
+                                            <span x-text="m.serve ? m.serve.requestsServed : 0"></span> reqs ·
+                                            <span x-text="formatBytes(m.serve ? m.serve.bytesServed : 0)"></span>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row">
+                                        <span class="hint">Disk free</span>
+                                        <span>
+                                            <template x-for="d in m.host.disk" :key="d.path">
+                                                <span class="disk-pill" :title="d.path">
+                                                    <span x-text="d.path"></span>:
+                                                    <strong x-text="formatBytes(d.usable)"></strong>
+                                                    <span x-show="d.total"> / <span x-text="formatBytes(d.total)"></span></span>
+                                                </span>
+                                            </template>
+                                        </span>
+                                    </div>
+                                    <div class="perf-row" x-show="Array.isArray(m.host.topThreads) && m.host.topThreads.length">
+                                        <span class="hint">Top CPU threads</span>
+                                        <span>
+                                            <template x-for="t in (m.host.topThreads || []).slice(0, 5)" :key="t.name">
+                                                <span class="thread-pill">
+                                                    <span x-text="t.name"></span>
+                                                    (<span x-text="formatMs(t.cpuMs)"></span>)
+                                                </span>
+                                            </template>
+                                        </span>
+                                    </div>
+                                </div>
+                            </template>
+                            <span class="hint" x-show="!$store.app.peerMetrics">loading…</span>
+                        </section>
+
+                    </div>
                 </div>
 
                 <footer class="modal-footer">

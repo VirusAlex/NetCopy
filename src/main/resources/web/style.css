@@ -575,6 +575,62 @@ body {
 .detail-file-row .file-size      { font-variant-numeric: tabular-nums; opacity: 0.85; }
 .detail-file-row .file-pct       { font-variant-numeric: tabular-nums; text-align: right; opacity: 0.75; }
 
+/* ---------- Detail dialog: Performance section ----------------------- */
+.detail-perf-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin: 14px 0 6px 0;
+}
+.detail-perf-head h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.detail-perf-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 10px;
+}
+.perf-card {
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 8px 10px;
+    background: var(--bg);
+    min-width: 0;
+}
+.perf-card h5 {
+    margin: 0 0 6px 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-2, #b6c5d8);
+}
+.perf-row {
+    display: grid;
+    grid-template-columns: 130px 1fr;
+    gap: 6px;
+    padding: 2px 0;
+    font-size: 12px;
+    align-items: baseline;
+    word-break: break-word;
+}
+.perf-row.punchline {
+    background: rgba(160, 200, 240, 0.06);
+    border-radius: 3px;
+    padding-left: 4px;
+    margin: 2px -4px;
+}
+.perf-row .hint { font-size: 11px; opacity: 0.6; text-transform: uppercase; }
+.disk-pill, .thread-pill {
+    display: inline-block;
+    background: var(--bg-3);
+    border-radius: 3px;
+    padding: 1px 6px;
+    margin: 1px 2px 1px 0;
+    font-size: 11px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+
 /* ---------- Scrollbars (subtle dark) ---------------------------------- */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: var(--bg); }

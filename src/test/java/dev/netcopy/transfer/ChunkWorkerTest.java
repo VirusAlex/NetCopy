@@ -325,7 +325,7 @@ class ChunkWorkerTest {
         @Override
         public byte[] pullChunk(String manifestId, String fileId,
                                 long offset, long length,
-                                FileChannel partialChannel) throws IOException {
+                                FileChannel partialChannel, Runnable onFirstByte) throws IOException {
             calls.incrementAndGet();
             return fn.pull(manifestId, fileId, offset, length, partialChannel);
         }

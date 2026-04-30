@@ -87,7 +87,7 @@ class HttpBlobPullerTest {
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "test-token")) {
             byte[] computed = puller.pullChunk(
-                "11111111-1111-1111-1111-111111111111", "f1", off, len, ch);
+                "11111111-1111-1111-1111-111111111111", "f1", off, len, ch, () -> {});
             assertArrayEquals(HexFormat.of().parseHex(expectedHashHex), computed);
         }
 
@@ -111,7 +111,7 @@ class HttpBlobPullerTest {
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "tok")) {
             assertThrows(BlobNotFoundException.class,
-                () -> puller.pullChunk("mid", "fid", 0L, 16L, ch));
+                () -> puller.pullChunk("mid", "fid", 0L, 16L, ch, () -> {}));
         }
     }
 
@@ -126,7 +126,7 @@ class HttpBlobPullerTest {
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "tok")) {
             assertThrows(SourceChangedException.class,
-                () -> puller.pullChunk("mid", "fid", 1_000_000L, 16L, ch));
+                () -> puller.pullChunk("mid", "fid", 1_000_000L, 16L, ch, () -> {}));
         }
     }
 
@@ -138,7 +138,7 @@ class HttpBlobPullerTest {
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "wrong")) {
             assertThrows(UnauthorizedException.class,
-                () -> puller.pullChunk("mid", "fid", 0L, 8L, ch));
+                () -> puller.pullChunk("mid", "fid", 0L, 8L, ch, () -> {}));
         }
     }
 
@@ -162,7 +162,7 @@ class HttpBlobPullerTest {
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "tok")) {
             assertThrows(HashMismatchException.class,
-                () -> puller.pullChunk("mid", "fid", 0L, payload.length, ch));
+                () -> puller.pullChunk("mid", "fid", 0L, payload.length, ch, () -> {}));
         }
     }
 
@@ -181,7 +181,7 @@ class HttpBlobPullerTest {
         Path partial = tempDir.resolve("partial.bin");
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "tok")) {
-            byte[] computed = puller.pullChunk("mid", "fid", 0L, payload.length, ch);
+            byte[] computed = puller.pullChunk("mid", "fid", 0L, payload.length, ch, () -> {});
             // No header to verify against — must not throw, and must surface the computed digest.
             assertArrayEquals(HexFormat.of().parseHex(xxh3Hex(payload)), computed);
         }
@@ -228,10 +228,10 @@ class HttpBlobPullerTest {
         Path partial = tempDir.resolve("partial.bin");
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "tok")) {
-            puller.pullChunk("mid", "f1", 0L, 1024L, ch);
-            puller.pullChunk("mid", "f1", 1024L, 1024L, ch);
-            puller.pullChunk("mid", "f1", 2048L, 1024L, ch);
-            puller.pullChunk("mid", "f1", 3072L, 1024L, ch);
+            puller.pullChunk("mid", "f1", 0L, 1024L, ch, () -> {});
+            puller.pullChunk("mid", "f1", 1024L, 1024L, ch, () -> {});
+            puller.pullChunk("mid", "f1", 2048L, 1024L, ch, () -> {});
+            puller.pullChunk("mid", "f1", 3072L, 1024L, ch, () -> {});
         }
 
         assertEquals(4, requestCount.get(), "expected exactly four requests to the test server");
@@ -267,7 +267,7 @@ class HttpBlobPullerTest {
         Path partial = tempDir.resolve("partial.bin");
         try (FileChannel ch = openWrite(partial);
              HttpBlobPuller puller = new HttpBlobPuller(baseUrl, "tok", external)) {
-            byte[] computed = puller.pullChunk("mid", "fid", 0L, payload.length, ch);
+            byte[] computed = puller.pullChunk("mid", "fid", 0L, payload.length, ch, () -> {});
             assertArrayEquals(HexFormat.of().parseHex(xxh3Hex(payload)), computed);
         }
         // After the puller's close(), an externally-supplied client must remain usable.

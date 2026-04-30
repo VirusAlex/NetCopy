@@ -32,14 +32,32 @@ public interface BlobPuller extends AutoCloseable {
      * and writes them into {@code partialChannel} at the same absolute offset using positional
      * writes. Returns the xxh3-128 digest (16 bytes) of the bytes that were received.
      *
+     * <p>{@code onFirstByte} is invoked exactly once per call, the first time the implementation
+     * has byte-level evidence that the source has begun streaming (the first inbound DATA frame
+     * for TCP, the first non-zero {@code InputStream.read} for HTTP). It exists so
+     * {@link ChunkWorker} can split "time the source spent before sending anything" from
+     * "time the bytes spent on the wire" for the per-chunk metrics. Call sites that don't care
+     * pass {@code () -> {}}.
+     *
      * @throws HashMismatchException if the peer announced a per-chunk hash and the received
      *                               bytes did not hash to that value
      * @throws IOException           on transport errors, short reads, etc.
      */
     byte[] pullChunk(String manifestId, String fileId,
                      long offset, long length,
-                     FileChannel partialChannel) throws IOException;
+                     FileChannel partialChannel,
+                     Runnable onFirstByte) throws IOException;
 
     /** Closes any owned transport resources (HTTP client, TCP sockets, ...). Idempotent. */
     void close();
+
+    /**
+     * Most-recently observed wait time inside the puller's connection pool / client (nanos).
+     * For HTTP this is essentially 0 — {@code java.net.http.HttpClient}'s pool is internal and
+     * we don't see contention from outside. For TCP it's the time {@code TcpConnectionPool.acquire}
+     * spent blocking on a free slot, which surfaces when the receiver's chunk parallelism is
+     * higher than the open-socket budget. Read by {@link ChunkWorker} right after a successful
+     * {@link #pullChunk} so the wait time can be attributed to the chunk that incurred it.
+     */
+    default long lastPoolAcquireWaitNanos() { return 0L; }
 }

@@ -46,6 +46,13 @@ public final class BlobTcpServer implements AutoCloseable {
     private final TokenGate tokens;
     private final PathResolver resolver;
     private final Function<UUID, Optional<Manifest>> manifests;
+    /** Source-side per-request timing accumulator. Exposed so {@code GET /api/metrics} can
+     *  publish it; otherwise the source is opaque to the receiver's diagnostic UI. */
+    private final dev.netcopy.metrics.ServeMetrics serveMetrics = new dev.netcopy.metrics.ServeMetrics();
+
+    public dev.netcopy.metrics.ServeMetrics serveMetrics() {
+        return serveMetrics;
+    }
 
     private volatile ServerSocketChannel ssc;
     private volatile Thread acceptThread;
@@ -176,7 +183,7 @@ public final class BlobTcpServer implements AutoCloseable {
     }
 
     private void acceptLoop() {
-        TcpConnectionHandler handler = new TcpConnectionHandler(tokens, resolver, manifests);
+        TcpConnectionHandler handler = new TcpConnectionHandler(tokens, resolver, manifests, serveMetrics);
         while (running) {
             SocketChannel client;
             try {
