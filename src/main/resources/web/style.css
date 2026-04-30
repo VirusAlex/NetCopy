@@ -222,6 +222,13 @@ body {
     user-select: none;
     border-bottom: 1px solid rgba(53, 60, 70, 0.4);
 }
+/* Cross-panel match highlights (v0.3.2). Defined BEFORE :hover and .is-selected
+   so those override on interaction. Same name + size + mtime → subtle green
+   ("almost certainly the same file, would be skipped"); same name + size but
+   different mtime → subtle yellow ("worth checking; could be the same content
+   with different copy time, or content drift"). Different size → no highlight. */
+.filerow.match-same         { background: rgba(109, 212, 154, 0.08); }
+.filerow.match-mtime-diff   { background: rgba(240, 195, 109, 0.10); }
 .filerow:hover { background: var(--row-hover); }
 .filerow.is-selected { background: var(--row-sel); }
 .filerow.is-dir .col-name { color: var(--accent-2); font-weight: 600; }

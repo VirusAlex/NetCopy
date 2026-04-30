@@ -109,7 +109,12 @@
                 </div>
                 <template x-for="e in local.entries" :key="e.name">
                     <div class="filerow"
-                         :class="{ 'is-dir': e.type === 'dir', 'is-selected': local.isSelected(e) }"
+                         :class="{
+                             'is-dir': e.type === 'dir',
+                             'is-selected': local.isSelected(e),
+                             'match-same': matchClass('local', e) === 'match-same',
+                             'match-mtime-diff': matchClass('local', e) === 'match-mtime-diff'
+                         }"
                          @click="local.onRowClick($event, e)"
                          @dblclick="local.onRowDblClick(e)">
                         <span class="col-check">
@@ -212,7 +217,12 @@
                 </div>
                 <template x-for="e in peer.entries" :key="e.name">
                     <div class="filerow"
-                         :class="{ 'is-dir': e.type === 'dir', 'is-selected': peer.isSelected(e) }"
+                         :class="{
+                             'is-dir': e.type === 'dir',
+                             'is-selected': peer.isSelected(e),
+                             'match-same': matchClass('peer', e) === 'match-same',
+                             'match-mtime-diff': matchClass('peer', e) === 'match-mtime-diff'
+                         }"
                          @click="peer.onRowClick($event, e)"
                          @dblclick="peer.onRowDblClick(e)">
                         <span class="col-check">
