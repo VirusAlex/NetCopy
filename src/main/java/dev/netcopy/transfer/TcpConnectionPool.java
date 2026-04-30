@@ -56,6 +56,14 @@ final class TcpConnectionPool implements AutoCloseable {
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition slotAvailable = lock.newCondition();
     private final Deque<SocketChannel> idle = new ArrayDeque<>();
+    /** Live (handed-out) sockets, tracked so {@link #close()} can forcefully abort them when
+     *  the user clicks Pause / Cancel — without this, in-flight reads on a 100 Mbit link
+     *  would tail for ~40-50 s before {@code pauseRequested} is honoured by the puller's
+     *  drain loop. Closing the underlying socket makes {@code FrameCodec.read} throw
+     *  IOException immediately so chunk workers fail fast and the puller's outcome turns
+     *  PAUSED in 1-2 s instead of tens of seconds. */
+    private final java.util.Set<SocketChannel> leased =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** Number of live connections (idle + leased). Bounded by {@link #poolSize}. */
     private int live;
@@ -110,6 +118,7 @@ final class TcpConnectionPool implements AutoCloseable {
                 SocketChannel sc = idle.pollFirst();
                 if (sc != null) {
                     lastAcquireWaitNanos.set(System.nanoTime() - startNanos);
+                    leased.add(sc);
                     return sc;
                 }
                 if (live < poolSize) {
@@ -120,6 +129,7 @@ final class TcpConnectionPool implements AutoCloseable {
                     try {
                         SocketChannel fresh = openAndHandshake();
                         lastAcquireWaitNanos.set(System.nanoTime() - startNanos);
+                        leased.add(fresh);
                         return fresh;
                     } catch (IOException | RuntimeException e) {
                         // Connect/handshake failed — release the slot we reserved.
@@ -159,6 +169,7 @@ final class TcpConnectionPool implements AutoCloseable {
      */
     void release(SocketChannel sc) {
         if (sc == null) return;
+        leased.remove(sc);
         lock.lock();
         try {
             if (closed) {
@@ -179,6 +190,7 @@ final class TcpConnectionPool implements AutoCloseable {
      */
     void discard(SocketChannel sc) {
         if (sc == null) return;
+        leased.remove(sc);
         closeQuietly(sc);
         lock.lock();
         try {
@@ -211,6 +223,16 @@ final class TcpConnectionPool implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+        // Aggressively close every still-leased connection so any in-flight FrameCodec.read /
+        // socketChannel.write currently blocked on those sockets bombs out with IOException
+        // immediately. Without this, a Pause click would have to wait for every in-flight chunk
+        // to drain naturally — on a 100 Mbit link with 16 × 32 MiB in flight that's ~50 s
+        // before pauseRequested actually takes effect. Worker threads' subsequent acquire()
+        // calls hit `closed=true` and throw, so retries fail fast instead of looping.
+        for (SocketChannel sc : leased) {
+            closeQuietly(sc);
+        }
+        leased.clear();
     }
 
     // --------------------------------------------------------------------------------------------
