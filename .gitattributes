@@ -1,0 +1,8 @@
+# Always use LF in shell scripts, regardless of the host OS git is configured
+# to checkout on. Windows checkouts of entrypoint.sh would otherwise CRLF the
+# file and break the shebang inside the container.
+*.sh text eol=lf
+
+# Same for the Dockerfile (commands are interpreted by /bin/sh inside the
+# build) and for any plain text whose meaning depends on line endings.
+Dockerfile text eol=lf
