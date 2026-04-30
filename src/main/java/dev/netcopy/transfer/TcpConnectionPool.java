@@ -45,8 +45,18 @@ final class TcpConnectionPool implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(TcpConnectionPool.class);
 
-    /** Protocol version this client speaks; matches {@code TcpConnectionHandler.SERVER_PROTO_VER}. */
-    static final byte CLIENT_PROTO_VER = 1;
+    /**
+     * Highest protocol version this client supports. The actual negotiated version is
+     * {@code min(CLIENT_PROTO_VER, server's HelloOk.serverProtoVer)} and may fall back to v1
+     * when peering with a pre-v0.3.0 build that hasn't seen v2.
+     *
+     * <p>v1 = legacy: source double-reads the file (hash pass, then stream pass) so it can
+     *        put XXH3 in {@link Frame.DataHead} before any DATA frames.<br>
+     *  v2 = single-pass: source reads once, hashing inline as bytes are streamed, and emits
+     *       {@link Frame.DataEndV2} carrying the hash at the trailer. Roughly 2× HDD
+     *       throughput on cold-cache reads.
+     */
+    static final byte CLIENT_PROTO_VER = 2;
 
     private final String peerHost;
     private final int peerPort;
@@ -64,6 +74,24 @@ final class TcpConnectionPool implements AutoCloseable {
      *  PAUSED in 1-2 s instead of tens of seconds. */
     private final java.util.Set<SocketChannel> leased =
         java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** Negotiated protocol version per live (idle or leased) socket. Set once at handshake
+     *  time and read by {@link TcpBlobPuller} to decide between v1 (DataHead carries xxh3,
+     *  source double-reads) and v2 (DataEndV2 carries xxh3, source single-pass). Survives
+     *  release+acquire cycles because the SocketChannel key is the same instance. Removed
+     *  on {@link #discard}/{@link #close} alongside the channel itself. */
+    private final java.util.concurrent.ConcurrentHashMap<SocketChannel, Byte> negotiatedVer =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Looks up the protocol version that was negotiated when {@code sc} was first opened
+     * (via the {@link Frame.HelloOk#serverProtoVer()} reply). Falls back to v1 if the
+     * channel isn't tracked, which is conservative — v1 always works.
+     */
+    public byte protoVerOf(SocketChannel sc) {
+        Byte v = negotiatedVer.get(sc);
+        return v == null ? (byte) 1 : v;
+    }
 
     /** Number of live connections (idle + leased). Bounded by {@link #poolSize}. */
     private int live;
@@ -191,6 +219,7 @@ final class TcpConnectionPool implements AutoCloseable {
     void discard(SocketChannel sc) {
         if (sc == null) return;
         leased.remove(sc);
+        negotiatedVer.remove(sc);
         closeQuietly(sc);
         lock.lock();
         try {
@@ -233,6 +262,7 @@ final class TcpConnectionPool implements AutoCloseable {
             closeQuietly(sc);
         }
         leased.clear();
+        negotiatedVer.clear();
     }
 
     // --------------------------------------------------------------------------------------------
@@ -269,12 +299,19 @@ final class TcpConnectionPool implements AutoCloseable {
                 throw new IOException(
                     "expected HELLO_OK, got " + reply.getClass().getSimpleName());
             }
-            if (helloOk.serverProtoVer() != CLIENT_PROTO_VER) {
+            // Negotiate down: pick the lower of "what we can speak" and "what the server
+            // says it speaks". This lets a v0.3.0+ client (CLIENT_PROTO_VER=2) talk to an
+            // older v0.2.x source (serverProtoVer=1) by falling back to the legacy
+            // double-pass DataHead path, instead of failing the handshake outright.
+            byte serverVer = helloOk.serverProtoVer();
+            if (serverVer < 1) {
                 throw new IOException(
-                    "incompatible serverProtoVer=" + (helloOk.serverProtoVer() & 0xFF));
+                    "incompatible serverProtoVer=" + (serverVer & 0xFF));
             }
-            log.info("tcp pool: HELLO_OK received from {}:{} (serverProtoVer={})",
-                peerHost, peerPort, helloOk.serverProtoVer() & 0xFF);
+            byte negotiated = (byte) Math.min(CLIENT_PROTO_VER & 0xFF, serverVer & 0xFF);
+            negotiatedVer.put(sc, negotiated);
+            log.info("tcp pool: HELLO_OK from {}:{} (serverProtoVer={}, negotiated=v{})",
+                peerHost, peerPort, serverVer & 0xFF, negotiated & 0xFF);
             ok = true;
             return sc;
         } finally {

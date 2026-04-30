@@ -140,7 +140,12 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
                 throw new IOException(
                     "DATA_HEAD length mismatch: expected=" + length + " got=" + head.length());
             }
-            byte[] expectedHash = head.xxh3();
+            // v1: head.xxh3 is the authoritative hash, verified against locally-computed
+            //     digest at end-of-stream.
+            // v2: head.xxh3 is sentinel zeros (source single-passed and couldn't put the
+            //     real hash up front); the real hash arrives in the trailing DataEndV2.
+            byte negotiatedVer = pool.protoVerOf(sc);
+            byte[] headHash = head.xxh3();
 
             Hasher hasher = new Xxh3Hasher();
             long received = 0L;
@@ -182,10 +187,27 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
                         // Observer must not break the puller; swallow.
                     }
                 } else if (next instanceof Frame.DataEnd end) {
+                    if (negotiatedVer >= 2) {
+                        throw new IOException(
+                            "got v1 DATA_END on v2-negotiated connection (source bug?)");
+                    }
                     if (end.reqId() != reqId) {
                         throw new IOException(
                             "DATA_END reqId mismatch: expected=" + reqId + " got=" + end.reqId());
                     }
+                    break;
+                } else if (next instanceof Frame.DataEndV2 endV2) {
+                    if (negotiatedVer < 2) {
+                        throw new IOException(
+                            "got v2 DATA_END_V2 on v1-negotiated connection (source bug?)");
+                    }
+                    if (endV2.reqId() != reqId) {
+                        throw new IOException(
+                            "DATA_END_V2 reqId mismatch: expected=" + reqId + " got=" + endV2.reqId());
+                    }
+                    // v2's trailer carries the authoritative hash. Replace the sentinel from
+                    // DataHead so the verify call below compares against this one.
+                    headHash = endV2.xxh3();
                     break;
                 } else if (next instanceof Frame.Err err) {
                     throwForErr(err);
@@ -202,7 +224,7 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
             }
 
             byte[] actualHash = hasher.digest();
-            ChunkVerifier.verify(expectedHash, actualHash);
+            ChunkVerifier.verify(headHash, actualHash);
 
             keepConnection = true;
             return actualHash;
