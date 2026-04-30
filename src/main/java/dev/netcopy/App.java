@@ -37,6 +37,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Set;
@@ -132,6 +133,10 @@ public final class App implements Callable<Integer> {
         HashCache hashCache = new HashCache();
         ProgressBus progressBus = new InMemoryProgressBus();
         ManifestRegistry manifestRegistry = new ManifestRegistry();
+        // Pre-v0.4.0 the registry's background TTL eviction was never started — entries
+        // accumulated forever on long-running daemons. 15 min sweep is well under the 24h
+        // default TTL so eviction is timely without burning CPU on a quiet box.
+        manifestRegistry.startBackgroundCleanup(Duration.ofMinutes(15));
         ExecutorService backgroundExec = Executors.newVirtualThreadPerTaskExecutor();
 
         ManifestPlanner.PlanConfig planConfig = new ManifestPlanner.PlanConfig(
@@ -160,6 +165,11 @@ public final class App implements Callable<Integer> {
 
         Javalin app = Javalin.create(cfg -> {
             cfg.showJavalinBanner = false;
+            // Cap body size so an authenticated client can't OOM us by posting a 10 GB
+            // manifest. 64 MiB is comfortably above any realistic manifest (each entry is
+            // ~200 bytes of JSON, so 64 MiB is ~300k files) but well below "trivial DoS".
+            // Javalin's default in 6.x is ~1 MiB which is too low for big-tree manifests.
+            cfg.http.maxRequestSize = 64L * 1024L * 1024L;
             // Serve the SPA from src/main/resources/web/ (classpath).
             cfg.staticFiles.add(staticCfg -> {
                 staticCfg.hostedPath = "/";

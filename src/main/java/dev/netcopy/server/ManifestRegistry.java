@@ -35,6 +35,17 @@ public final class ManifestRegistry implements AutoCloseable {
     /** Default time-to-live for manifests stored without an explicit TTL: 24 hours. */
     public static final Duration DEFAULT_TTL = Duration.ofHours(24);
 
+    /**
+     * Hard cap on the number of stored manifests, INCLUDING expired-but-not-yet-evicted ones.
+     * Even with the background cleanup running every 15 min, a burst of plan requests could
+     * accumulate enough entries to OOM the JVM if no upper bound were enforced. At 10k entries
+     * × ~5 KiB each (a typical manifest with ~25 file entries), the registry caps at ~50 MiB
+     * worst case — comfortable on any sensible host. When full, the OLDEST entry is evicted
+     * to make room (LRU-by-storedAt rather than reject — manifests are commonly produced in
+     * bursts and a small batch of brand-new entries is more useful than a sticky old one).
+     */
+    public static final int MAX_ENTRIES = 10_000;
+
     private final ConcurrentHashMap<UUID, Entry> entries = new ConcurrentHashMap<>();
     private final Duration ttl;
     private final TimeSource clock;
@@ -80,7 +91,29 @@ public final class ManifestRegistry implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("ManifestRegistry is closed");
         }
-        entries.put(m.manifestId(), new Entry(m, clock.nowMillis()));
+        long now = clock.nowMillis();
+        // Evict the oldest entry if we're at the cap. Cheap when not full; O(N) with the
+        // current map when the cap is hit, which only happens on truly pathological burst
+        // patterns (10k manifests in flight). Acceptable.
+        if (entries.size() >= MAX_ENTRIES && !entries.containsKey(m.manifestId())) {
+            UUID oldestKey = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (Map.Entry<UUID, Entry> kv : entries.entrySet()) {
+                long ts = kv.getValue().storedAt();
+                if (ts < oldestTs) {
+                    oldestTs = ts;
+                    oldestKey = kv.getKey();
+                }
+            }
+            if (oldestKey != null) {
+                entries.remove(oldestKey);
+                if (log.isDebugEnabled()) {
+                    log.debug("ManifestRegistry: evicted oldest entry to stay at MAX_ENTRIES={}",
+                              MAX_ENTRIES);
+                }
+            }
+        }
+        entries.put(m.manifestId(), new Entry(m, now));
         return m;
     }
 
