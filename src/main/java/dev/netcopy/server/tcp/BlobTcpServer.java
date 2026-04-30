@@ -191,6 +191,12 @@ public final class BlobTcpServer implements AutoCloseable {
                 }
                 continue;
             }
+            String remote = "?";
+            try {
+                remote = String.valueOf(client.getRemoteAddress());
+            } catch (IOException ignored) { /* best-effort */ }
+            log.info("blob-tcp accept from {}", remote);
+            String remoteFinal = remote;
             Thread.ofVirtual()
                 .name("blob-tcp-conn")
                 .start(() -> {
@@ -199,7 +205,7 @@ public final class BlobTcpServer implements AutoCloseable {
                     try {
                         handler.handle(client);
                     } catch (Throwable t) {
-                        log.warn("connection handler crashed", t);
+                        log.warn("connection handler crashed (remote={})", remoteFinal, t);
                     } finally {
                         connectionThreads.remove(self);
                         try {

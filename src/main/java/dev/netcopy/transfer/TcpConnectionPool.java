@@ -201,14 +201,21 @@ final class TcpConnectionPool implements AutoCloseable {
 
     // --------------------------------------------------------------------------------------------
 
+    /** Connect timeout (ms) used to bail out fast if the peer is unreachable. */
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
+
     private SocketChannel openAndHandshake() throws IOException {
         log.info("tcp pool: connecting to {}:{} (HELLO handshake)", peerHost, peerPort);
         SocketChannel sc = SocketChannel.open();
         boolean ok = false;
         try {
             sc.configureBlocking(true);
-            sc.connect(new InetSocketAddress(peerHost, peerPort));
+            // Use Socket.connect(addr, timeout) so an unreachable peer fails in seconds rather
+            // than after the kernel's tcp_syn_retries budget (~3 minutes).
+            sc.socket().connect(new InetSocketAddress(peerHost, peerPort), CONNECT_TIMEOUT_MS);
+            log.info("tcp pool: TCP connected to {}:{}, sending HELLO", peerHost, peerPort);
             FrameCodec.write(sc, new Frame.Hello(CLIENT_PROTO_VER, token));
+            log.info("tcp pool: HELLO sent to {}:{}, awaiting HELLO_OK", peerHost, peerPort);
             Frame reply;
             try {
                 reply = FrameCodec.read(sc);
@@ -230,6 +237,8 @@ final class TcpConnectionPool implements AutoCloseable {
                 throw new IOException(
                     "incompatible serverProtoVer=" + (helloOk.serverProtoVer() & 0xFF));
             }
+            log.info("tcp pool: HELLO_OK received from {}:{} (serverProtoVer={})",
+                peerHost, peerPort, helloOk.serverProtoVer() & 0xFF);
             ok = true;
             return sc;
         } finally {

@@ -99,30 +99,38 @@ final class TcpConnectionHandler {
      *         {@code false} if we already wrote an error and want to close.
      */
     private boolean performHandshake(SocketChannel client) throws IOException {
+        String remote = remoteOf(client);
         Frame first;
         try {
             first = FrameCodec.read(client);
         } catch (EOFException e) {
+            log.info("handshake: client {} closed before HELLO", remote);
             return false;
         }
         if (first == null) {
+            log.info("handshake: client {} closed before HELLO (null frame)", remote);
             return false;
         }
         if (!(first instanceof Frame.Hello hello)) {
+            log.warn("handshake: client {} sent non-HELLO frame type=0x{}",
+                remote, String.format("%02x", first.type() & 0xFF));
             tryWrite(client, new Frame.Err(0, FrameCodec.ERR_BAD_REQUEST,
                 "expected HELLO as first frame"));
             return false;
         }
         if (hello.protoVer() != SERVER_PROTO_VER) {
+            log.warn("handshake: client {} unsupported protoVer={}", remote, hello.protoVer() & 0xFF);
             tryWrite(client, new Frame.Err(0, FrameCodec.ERR_INCOMPATIBLE_VERSION,
                 "unsupported protoVer: " + (hello.protoVer() & 0xFF)));
             return false;
         }
         if (!tokens.matches(hello.token())) {
+            log.warn("handshake: client {} unauthorized (bad token)", remote);
             tryWrite(client, new Frame.Err(0, FrameCodec.ERR_UNAUTHORIZED, "unauthorized"));
             return false;
         }
         FrameCodec.write(client, new Frame.HelloOk(SERVER_PROTO_VER));
+        log.info("handshake: client {} HELLO ok, sent HELLO_OK", remote);
         return true;
     }
 
@@ -149,8 +157,11 @@ final class TcpConnectionHandler {
     }
 
     private void handleRequest(SocketChannel client, Frame.Request req) throws IOException {
+        log.info("REQUEST reqId={} manifest={} fileId={} offset={} length={}",
+            req.reqId(), req.manifestId(), req.fileId(), req.offset(), req.length());
         Optional<Manifest> manifestOpt = manifests.apply(req.manifestId());
         if (manifestOpt.isEmpty()) {
+            log.warn("REQUEST reqId={}: manifest {} not found", req.reqId(), req.manifestId());
             FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
                 "manifest not found"));
             return;
@@ -280,6 +291,14 @@ final class TcpConnectionHandler {
             FrameCodec.write(client, new Frame.Data(reqId, body));
             pos += got;
             remaining -= got;
+        }
+    }
+
+    private static String remoteOf(SocketChannel client) {
+        try {
+            return String.valueOf(client.getRemoteAddress());
+        } catch (IOException e) {
+            return "?";
         }
     }
 
