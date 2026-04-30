@@ -545,6 +545,16 @@ function formatBps(n) {
     return formatBytes(n) + '/s';
 }
 
+/**
+ * Like {@link formatBps} but renders zero / missing as an em-dash. Used in places where a
+ * "0 B/s" string would be misleading (e.g., the detail dialog's avg field on a completed
+ * transfer that had no measurable bytes pulled in its last session).
+ */
+function formatBpsOrDash(n) {
+    if (n == null || isNaN(n) || n <= 0) return '—';
+    return formatBytes(n) + '/s';
+}
+
 function formatMtime(ms) {
     if (!ms) return '';
     // Server emits seconds (epoch) for browse mtime; convert if needed.

@@ -421,7 +421,7 @@
                                 <span class="dot">&middot;</span>
                             </span>
                         </template>
-                        <span x-text="formatBps(t.avgThroughputBps) + ' avg'"></span>
+                        <span x-text="formatBpsOrDash(t.avgThroughputBps) + ' avg'"></span>
                         <span class="dot">&middot;</span>
                         <span x-text="'duration ' + formatDuration(t.totalDurationMs)"></span>
                         <span class="dot" x-show="t.failureReason">&middot;</span>
@@ -483,9 +483,22 @@
                                 <span x-text="$store.app.selectedTransfer().totalFiles"></span>
                             </strong>
                         </div>
-                        <div>
+                        <!--
+                            Throughput rendering depends on lifecycle state:
+                              - running:   "current / avg"   (live numbers)
+                              - terminal:  "avg"             (current is always 0 once the
+                                                              transfer is done; showing
+                                                              "0 B/s / X avg" reads as broken)
+                            formatBpsOrDash renders missing / zero as "—" so a no-op resume
+                            (everything already in the bitmap) doesn't show "0 B/s avg".
+                        -->
+                        <div x-show="$store.app.selectedTransfer().state === 'running'">
                             <span class="hint">Throughput</span>
-                            <strong x-text="formatBps($store.app.selectedTransfer().currentThroughputBps) + ' / ' + formatBps($store.app.selectedTransfer().avgThroughputBps) + ' avg'"></strong>
+                            <strong x-text="formatBps($store.app.selectedTransfer().currentThroughputBps) + ' now / ' + formatBpsOrDash($store.app.selectedTransfer().avgThroughputBps) + ' avg'"></strong>
+                        </div>
+                        <div x-show="$store.app.selectedTransfer().state !== 'running'">
+                            <span class="hint">Avg throughput</span>
+                            <strong x-text="formatBpsOrDash($store.app.selectedTransfer().avgThroughputBps)"></strong>
                         </div>
                         <div>
                             <span class="hint">Peer</span>
