@@ -27,20 +27,24 @@ container (recommended — no JDK install) or a plain JAR.
 ### Docker (no JDK required)
 
 ```bash
+mkdir -p ~/.netcopy/state
 docker run -d --name netcopy \
     --user "$(id -u):$(id -g)" \
     -p 7777:7777 -p 7778:7778 \
     -v /srv/share:/share:ro \
     -v /srv/incoming:/incoming \
-    -v netcopy-state:/var/lib/netcopy \
+    -v ~/.netcopy/state:/var/lib/netcopy \
     ghcr.io/virusalex/netcopy:latest
 docker logs netcopy | head            # grab the auto-generated token
 ```
 
 The image always serves the host paths mounted at `/share` (read-only,
 exposed to the peer) and `/incoming` (the destination for incoming files).
-`/var/lib/netcopy` holds resume state and should be a named volume or a
-host path so it survives container restarts.
+`/var/lib/netcopy` holds resume state — **use a bind-mount** to a host
+directory you own, NOT a Docker named volume. Docker creates named-volume
+mount points as root, which blocks unprivileged container users (which is
+what `--user "$(id -u):$(id -g)"` makes you) from writing into them. A
+bind-mount to `~/.netcopy/state` (created by you) keeps ownership sane.
 
 To pin a specific version, use `ghcr.io/virusalex/netcopy:0.2.4` (or
 `:main` for the rolling pre-release built from the latest `main` commit).
@@ -54,17 +58,22 @@ writes to `/incoming` will be owned by uid `10001`, and you'll need
 `--user "$(id -u):$(id -g)"`** so the container runs as you and the
 created files are owned by you.
 
-If you've already run NetCopy without `--user` and have files / state
-owned by `10001`:
+If you've already run NetCopy without `--user` and have files (in
+`/incoming`) owned by `10001`:
 
 ```bash
-# Take ownership of the receive directory and the state volume.
 sudo chown -R "$(id -u):$(id -g)" /srv/incoming
-sudo chown -R "$(id -u):$(id -g)" \
-    "$(docker volume inspect -f '{{ .Mountpoint }}' netcopy-state)"
 ```
 
 Then re-run with `--user` and you're back to normal Unix permissions.
+
+If you'd been using a Docker **named volume** for state (`-v
+netcopy-state:/var/lib/netcopy` from older docs), `docker volume rm` it
+and switch to a host bind-mount as shown above — chown'ing the named
+volume's contents won't help because the parent mountpoint stays
+root-owned by Docker, so a freshly-volumed run still can't write into
+it. Migrating in-flight transfers across that switch is not currently
+supported; cancel them in the UI before swapping the mount.
 
 Alternative: if you really want files to belong to a different non-root
 user (e.g. a dedicated `media` account), pass that uid/gid instead —
