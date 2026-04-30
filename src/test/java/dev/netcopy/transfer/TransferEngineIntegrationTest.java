@@ -98,11 +98,6 @@ class TransferEngineIntegrationTest {
     // Tests
     // ---------------------------------------------------------------------------------------------
 
-    @org.junit.jupiter.api.Disabled(
-        "Hangs on Linux CI (passes locally on developer machines that can run Jetty); "
-        + "follow-up needed to nail down the completion-wait condition. "
-        + "End-to-end correctness still covered by BlobHttpRoutesTest + BlobTcpServerIntegrationTest "
-        + "+ ChunkWorkerTest + FileFinalizerTest at the unit level.")
     @Test
     void singleFileSingleChunkHttpTransferCompletesWithMatchingHash() throws Exception {
         byte[] payload = randomBytes(8 * 1024, 0xC0FFEE);
@@ -151,9 +146,6 @@ class TransferEngineIntegrationTest {
         }
     }
 
-    @org.junit.jupiter.api.Disabled(
-        "Hangs on Linux CI; see singleFileSingleChunkHttpTransferCompletesWithMatchingHash "
-        + "for the full story. Follow-up needed to nail down the completion-wait condition.")
     @Test
     void multiChunkTransferCompletesWhenChunkSizeIsSmallerThanFile() throws Exception {
         // 64 KiB payload split into 8 KiB chunks → 8 chunks per file.
@@ -254,6 +246,12 @@ class TransferEngineIntegrationTest {
         sourcePort = sourceApp.port();
     }
 
+    /**
+     * Polls {@link TransferEngine#status(String)} until the job reaches a terminal lifecycle
+     * (COMPLETED / FAILED / CANCELLED) or the deadline expires. Returns the terminal status; throws
+     * an {@link AssertionError} carrying the last observed state and per-file progress for easy
+     * post-mortem when the deadline is hit.
+     */
     private TransferEngine.TransferStatus waitForCompletion(TransferEngine engine, String id, long timeoutMs)
         throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
@@ -268,10 +266,37 @@ class TransferEngineIntegrationTest {
                     return last;
                 }
             }
+            // Tight 50 ms polling loop — see helper comment in the task description; deliberately
+            // not Thread.sleep(1000) since both tests run with sub-100ms work on Linux.
             Thread.sleep(50);
         }
-        throw new AssertionError("transfer did not reach a terminal state within "
-            + timeoutMs + "ms; last status=" + last);
+        throw new AssertionError(diagnoseHang(id, timeoutMs, last));
+    }
+
+    /**
+     * Builds a multi-line diagnostic string for a polling timeout: lifecycle, per-file state and
+     * bytes-done counters, throughput readouts. Surfaces enough information that a CI failure log
+     * pin-points which file/chunk got stuck without having to re-run with a debugger attached.
+     */
+    private static String diagnoseHang(String id, long timeoutMs, TransferEngine.TransferStatus last) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("transfer ").append(id).append(" did not reach a terminal state within ")
+            .append(timeoutMs).append("ms; last status=");
+        if (last == null) {
+            sb.append("<none>");
+            return sb.toString();
+        }
+        sb.append(last.state()).append(" (").append(last.bytesDone()).append('/')
+            .append(last.totalBytes()).append(" bytes, ")
+            .append(last.filesDone()).append('/').append(last.totalFiles())
+            .append(" files, currentBps=").append(last.currentThroughputBps())
+            .append(", avgBps=").append(last.avgThroughputBps()).append(")");
+        for (TransferEngine.FileStatus fs : last.files()) {
+            sb.append("\n  file ").append(fs.relPath())
+                .append(" state=").append(fs.state())
+                .append(" bytesDone=").append(fs.bytesDone()).append('/').append(fs.size());
+        }
+        return sb.toString();
     }
 
     private static byte[] randomBytes(int n, long seed) {

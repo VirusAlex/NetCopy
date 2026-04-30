@@ -196,7 +196,24 @@ final class Puller {
             return;
         }
 
-        Outcome outcome = processManifest(job, manifest, puller, targetBase);
+        Outcome outcome;
+        try {
+            outcome = processManifest(job, manifest, puller, targetBase);
+        } catch (RuntimeException ex) {
+            // Defense-in-depth: processManifest is supposed to swallow per-file exceptions and
+            // promote them to Outcome.FAILED, but if it ever leaks an unchecked exception (e.g.
+            // RejectedExecutionException from a constrained CI executor, OutOfMemoryError-induced
+            // wrappers, etc.) we must NOT leave the job stuck in RUNNING. Falling through to the
+            // FAILED branch persists the terminal lifecycle and notifies subscribers.
+            log.error("job {} processManifest leaked an unchecked exception: {}",
+                job.id(), ex.toString(), ex);
+            try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
+            persistTerminal(job, JobState.JobLifecycle.FAILED);
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "internal_error", ex.toString()));
+            return;
+        }
 
         try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
 
@@ -577,7 +594,17 @@ final class Puller {
 
     private JobState persistTerminal(JobState job, JobState.JobLifecycle target) {
         long now = System.currentTimeMillis();
-        Long completedAt = (target == JobState.JobLifecycle.COMPLETED) ? now : job.completedAt();
+        // NB: spelled out as an if/else (rather than a ternary) because a ternary mixing a
+        // primitive `long` with a boxed `Long` triggers JLS §15.25.2 numeric promotion, which
+        // unboxes the `Long` operand. When `job.completedAt()` is null (the normal case until
+        // the job actually completes), that auto-unboxing throws NullPointerException — which is
+        // exactly the bug that left transfers stuck in PLANNED.
+        Long completedAt;
+        if (target == JobState.JobLifecycle.COMPLETED) {
+            completedAt = now;
+        } else {
+            completedAt = job.completedAt();
+        }
         JobState updated = new JobState(
             job.id(), job.direction(), job.peerUrl(), job.peerTcpPort(), job.protocol(),
             job.manifestJson(), job.targetRootIdx(), job.targetSubdir(),
