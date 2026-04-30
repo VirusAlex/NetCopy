@@ -252,6 +252,10 @@ function dualBrowser() {
                 t.state = result.state || 'running';
                 t.totalBytes = manifest.totalBytes || 0;
                 t.totalFiles = manifest.totalFiles || 0;
+                // toPeer creates the transfer on the peer (peer is the
+                // puller); toLocal creates it locally. Tag accordingly so
+                // pause/resume/cancel hit the right node.
+                t.host = (m.direction === 'toPeer') ? 'peer' : 'local';
 
                 store.drawerOpen = true;
                 this.closeModal();

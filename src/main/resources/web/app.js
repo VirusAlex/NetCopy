@@ -23,6 +23,15 @@ document.addEventListener('alpine:init', () => {
         wsConnected: false,
         wsReconnectTimer: null,
         wsReconnectAttempts: 0,
+        // Mirror connection to the peer's WS so this UI sees progress events
+        // for transfers whose puller lives on the peer (i.e. "push" /
+        // toPeer-direction transfers we initiated, or anything started from
+        // the peer side that names us as source). Without this, viewing the
+        // UI from the source-side host would silently miss every event.
+        peerWs: null,
+        peerWsConnected: false,
+        peerWsReconnectTimer: null,
+        peerWsReconnectAttempts: 0,
         drawerOpen: true,
 
         // ---- init -------------------------------------------------------
@@ -74,6 +83,7 @@ document.addEventListener('alpine:init', () => {
         async connectPeer() {
             if (!this.peerUrl || !this.peerToken) {
                 this.peerOk = false;
+                this.closePeerWs();
                 return;
             }
             localStorage.setItem('netcopy.peerUrl', this.peerUrl);
@@ -86,10 +96,14 @@ document.addEventListener('alpine:init', () => {
                     const info = await r.json();
                     this.peerTcpPort = info.tcpPort || 0;
                     this.peerHostname = info.hostname || null;
+                    this.openPeerWs();
                     document.dispatchEvent(new CustomEvent('netcopy:peer-ready'));
+                } else {
+                    this.closePeerWs();
                 }
             } catch (_) {
                 this.peerOk = false;
+                this.closePeerWs();
             }
         },
 
@@ -183,8 +197,80 @@ document.addEventListener('alpine:init', () => {
         },
 
         wsSubscribe(transferId) {
-            if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-            this.ws.send(JSON.stringify({ type: 'Subscribe', transferId }));
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify({ type: 'Subscribe', transferId }));
+            }
+            // Always also subscribe on the peer's WS — each side only knows
+            // about its own transfers, so duplicate subscribes are harmless
+            // (the side that doesn't own the id will simply never publish
+            // any events for it).
+            if (this.peerWs && this.peerWs.readyState === WebSocket.OPEN) {
+                this.peerWs.send(JSON.stringify({ type: 'Subscribe', transferId }));
+            }
+        },
+
+        // ---- peer WebSocket --------------------------------------------
+        openPeerWs() {
+            if (!this.peerToken) return;
+            const peerBase = this.normalisedPeerUrl();
+            if (!peerBase) return;
+            this.closePeerWs();
+            let peerHost;
+            try {
+                peerHost = new URL(peerBase).host;
+            } catch (_) {
+                return;
+            }
+            const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const url = `${proto}//${peerHost}/ws/progress?token=${encodeURIComponent(this.peerToken)}`;
+            try {
+                this.peerWs = new WebSocket(url);
+            } catch (e) {
+                console.warn('[netcopy] peer ws ctor failed', e);
+                this.schedulePeerReconnect();
+                return;
+            }
+            this.peerWs.onopen = () => {
+                this.peerWsConnected = true;
+                this.peerWsReconnectAttempts = 0;
+                this.transfers.forEach(t => {
+                    if (this.peerWs && this.peerWs.readyState === WebSocket.OPEN) {
+                        this.peerWs.send(JSON.stringify({ type: 'Subscribe', transferId: t.id }));
+                    }
+                });
+            };
+            this.peerWs.onclose = () => {
+                this.peerWsConnected = false;
+                this.schedulePeerReconnect();
+            };
+            this.peerWs.onerror = () => {
+                this.peerWsConnected = false;
+            };
+            this.peerWs.onmessage = (ev) => this.handleWsMessage(ev.data);
+        },
+
+        closePeerWs() {
+            if (this.peerWsReconnectTimer) {
+                clearTimeout(this.peerWsReconnectTimer);
+                this.peerWsReconnectTimer = null;
+            }
+            if (this.peerWs) {
+                try { this.peerWs.onclose = null; this.peerWs.close(); } catch (_) {}
+                this.peerWs = null;
+            }
+            this.peerWsConnected = false;
+        },
+
+        schedulePeerReconnect() {
+            if (!this.peerToken || !this.peerOk) return;
+            if (this.peerWsReconnectTimer) return;
+            const n = Math.min(this.peerWsReconnectAttempts, 6);
+            const delay = Math.min(15000, 500 * Math.pow(2, n));
+            this.peerWsReconnectAttempts++;
+            this.peerWsReconnectTimer = setTimeout(() => {
+                this.peerWsReconnectTimer = null;
+                this.openPeerWs();
+            }, delay);
         },
 
         handleWsMessage(raw) {
@@ -248,6 +334,12 @@ document.addEventListener('alpine:init', () => {
                 id,
                 state: 'planned',
                 protocol: 'http',
+                // 'local' or 'peer' — which side owns this transfer's puller
+                // (and so should receive pause/resume/cancel REST calls).
+                // null means "not known yet"; the next mergeServerTransfers
+                // tick will tag it once the owning side's poll list returns
+                // this id.
+                host: null,
                 bytesDone: 0,
                 totalBytes: 0,
                 filesDone: 0,
@@ -286,12 +378,21 @@ document.addEventListener('alpine:init', () => {
         // The WS feed is the primary source, but we poll /api/transfers
         // every 5s as a safety net (e.g. a transfer was started by another
         // browser tab, or we missed events while disconnected).
+        // Polls BOTH local and peer so the UI is symmetric: a transfer
+        // whose puller lives on the peer (because the user pushed FROM
+        // here) shows up the same way as a local-pulled one.
         async refreshLoop() {
             const tick = async () => {
                 if (this.localToken && this.localOk) {
                     try {
                         const list = await this.apiLocal('/api/transfers');
-                        if (Array.isArray(list)) this.mergeServerTransfers(list);
+                        if (Array.isArray(list)) this.mergeServerTransfers(list, 'local');
+                    } catch (_) { /* ignore */ }
+                }
+                if (this.peerToken && this.peerOk) {
+                    try {
+                        const list = await this.apiPeer('/api/transfers');
+                        if (Array.isArray(list)) this.mergeServerTransfers(list, 'peer');
                     } catch (_) { /* ignore */ }
                 }
                 setTimeout(tick, 5000);
@@ -299,9 +400,14 @@ document.addEventListener('alpine:init', () => {
             tick();
         },
 
-        mergeServerTransfers(list) {
+        mergeServerTransfers(list, host) {
             for (const s of list) {
                 const t = this.findOrCreateTransfer(s.id);
+                // Tag the transfer with the host that owns it so pause /
+                // resume / cancel know which API to call. The owner is the
+                // node whose puller is running this job; the other side
+                // never sees this id in its /api/transfers list.
+                if (host) t.host = host;
                 // Don't clobber WS-driven progress with stale data: only
                 // adopt fields where the server's snapshot is newer or we
                 // have nothing yet.

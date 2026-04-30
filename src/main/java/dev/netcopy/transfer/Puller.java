@@ -89,6 +89,11 @@ final class Puller {
 
     private final ThroughputMeter meter = new ThroughputMeter();
 
+    /** Cadence of {@link ProgressEvent.TransferProgress} ticks (ms). The WebSocket layer caps
+     *  per-(session, transferId) forwarding at 200 ms anyway, so 250 ms is a sensible upstream
+     *  rate that gives the UI a near-real-time feel without flooding. */
+    private static final long PROGRESS_TICK_MS = 250L;
+
     Puller(JobState jobInitial,
            String peerToken,
            ObjectMapper mapper,
@@ -155,6 +160,9 @@ final class Puller {
                  jobInitial.id(), manifest.entries().size(), manifest.totalBytes());
 
         JobState job = persistTerminal(jobInitial, JobState.JobLifecycle.RUNNING);
+        bus.publish(new ProgressEvent.ManifestReady(
+            job.id(), System.currentTimeMillis(),
+            manifest.manifestId().toString(), manifest.totalBytes(), manifest.totalFiles()));
         bus.publish(new ProgressEvent.TransferStarted(
             job.id(), System.currentTimeMillis(), protocolWireName(job.protocol())));
 
@@ -201,6 +209,13 @@ final class Puller {
             return;
         }
 
+        // Start the periodic TransferProgress publisher. The ticker reads fileProgress + the
+        // throughput meter and publishes an aggregate event every PROGRESS_TICK_MS; without it,
+        // the UI never observes per-chunk byte progress (the per-chunk ChunkCompleted event is
+        // intentionally ignored by the UI to keep the wire chatty-free).
+        AtomicBoolean tickerStop = new AtomicBoolean(false);
+        Thread tickerThread = startProgressTicker(job, manifest, tickerStop);
+
         Outcome outcome;
         try {
             outcome = processManifest(job, manifest, puller, targetBase);
@@ -212,6 +227,7 @@ final class Puller {
             // FAILED branch persists the terminal lifecycle and notifies subscribers.
             log.error("job {} processManifest leaked an unchecked exception: {}",
                 job.id(), ex.toString(), ex);
+            stopProgressTicker(tickerStop, tickerThread);
             try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
             persistTerminal(job, JobState.JobLifecycle.FAILED);
             bus.publish(new ProgressEvent.TransferFailed(
@@ -220,6 +236,10 @@ final class Puller {
             return;
         }
 
+        stopProgressTicker(tickerStop, tickerThread);
+        // One last snapshot so the UI sees the final-but-pre-terminal state (e.g. 100% bytesDone
+        // before TransferCompleted fires).
+        publishProgressSnapshot(job, manifest);
         try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
 
         long durationMs = meter.durationMs();
@@ -522,6 +542,81 @@ final class Puller {
             if (err instanceof RuntimeException re) throw re;
             throw new IOException("chunk worker failed", err);
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Progress publishing
+    // ---------------------------------------------------------------------------------------------
+
+    private Thread startProgressTicker(JobState job, Manifest manifest, AtomicBoolean stop) {
+        Thread t = Thread.ofVirtual()
+            .name("netcopy-progress-" + job.id())
+            .start(() -> {
+                while (!stop.get()) {
+                    try {
+                        Thread.sleep(PROGRESS_TICK_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (stop.get()) {
+                        return;
+                    }
+                    try {
+                        publishProgressSnapshot(job, manifest);
+                    } catch (RuntimeException ex) {
+                        // Don't let a transient publish failure kill the ticker.
+                        log.debug("progress ticker publish failed for job {}: {}",
+                            job.id(), ex.toString());
+                    }
+                }
+            });
+        return t;
+    }
+
+    private void stopProgressTicker(AtomicBoolean stop, Thread tickerThread) {
+        stop.set(true);
+        if (tickerThread != null) {
+            tickerThread.interrupt();
+            try {
+                tickerThread.join(500L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Snapshots current per-file progress + throughput meter into a single {@link
+     *  ProgressEvent.TransferProgress} and publishes it. Safe to call from any thread. */
+    private void publishProgressSnapshot(JobState job, Manifest manifest) {
+        long bytesDoneTotal = 0L;
+        int filesDoneTotal = 0;
+        List<ProgressEvent.FileSnapshot> active = new ArrayList<>();
+        for (Manifest.Entry e : manifest.entries()) {
+            if (e.type() != Manifest.EntryType.FILE) continue;
+            FileProgress fp = fileProgress.get(e.id());
+            long bytesDone;
+            String state;
+            if (fp != null) {
+                bytesDone = fp.bytesDone();
+                state = fp.state();
+            } else {
+                bytesDone = 0L;
+                state = "pending";
+            }
+            bytesDoneTotal += bytesDone;
+            if ("done".equals(state) || "skipped".equals(state) || "failed".equals(state)) {
+                filesDoneTotal += 1;
+            } else if ("downloading".equals(state) || "verifying".equals(state)) {
+                active.add(new ProgressEvent.FileSnapshot(e.id(), e.relPath(), bytesDone, e.size()));
+            }
+        }
+        bus.publish(new ProgressEvent.TransferProgress(
+            job.id(), System.currentTimeMillis(),
+            bytesDoneTotal, manifest.totalBytes(),
+            filesDoneTotal, manifest.totalFiles(),
+            meter.currentBps(), meter.avgBps(),
+            List.copyOf(active)));
     }
 
     // ---------------------------------------------------------------------------------------------

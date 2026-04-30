@@ -15,10 +15,15 @@ function transferDrawer() {
 
         async _action(t, kind) {
             const store = Alpine.store('app');
+            // The transfer's puller lives on whichever node created it.
+            // pause/resume/cancel must reach THAT node — calling the
+            // wrong side returns 404 because the id only exists on the
+            // owner. Default to local for legacy entries with no tag.
+            const call = (t.host === 'peer')
+                ? store.apiPeer(`/api/transfers/${encodeURIComponent(t.id)}/${kind}`, { method: 'POST' })
+                : store.apiLocal(`/api/transfers/${encodeURIComponent(t.id)}/${kind}`, { method: 'POST' });
             try {
-                await store.apiLocal(`/api/transfers/${encodeURIComponent(t.id)}/${kind}`, {
-                    method: 'POST',
-                });
+                await call;
                 // Optimistic state update; WS will overwrite shortly.
                 if (kind === 'pause')  t.state = 'paused';
                 if (kind === 'resume') t.state = 'running';
