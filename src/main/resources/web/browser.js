@@ -56,6 +56,15 @@ function dualBrowser() {
             chunksPerFile: 8,
             error: null,
             submitting: false,
+            // v0.3.1+ pre-flight numbers populated when the modal opens:
+            //   selectionBytes — sum from the source panel's selectedBytes
+            //   selectionFiles — count from the source panel's selectedFiles
+            //   targetFree     — { usable, total } for the currently-selected
+            //                    targetRoot (refetched on root change). null
+            //                    until first fetch returns.
+            selectionBytes: 0,
+            selectionFiles: 0,
+            targetFree: null,
         },
 
         init() {
@@ -152,7 +161,35 @@ function dualBrowser() {
             this.modal.overwriteConfirm = false;
             this.modal.error = null;
             this.modal.submitting = false;
+            // Carry the source panel's already-aggregated stats into the modal so the
+            // pre-flight panel ("about to transfer X bytes; free space on target = Y")
+            // is populated immediately on open. recomputeSelectionStats fires on every
+            // toggle, so the source numbers are always current.
+            this.modal.selectionBytes = src.selectedBytes || 0;
+            this.modal.selectionFiles = src.selectedFiles || 0;
+            // Whichever destination panel is on the OTHER side already has rootFree for
+            // its currently-shown root. If the modal lets the user pick a different
+            // target root, refetchTargetFree() updates this on change.
+            this.modal.targetFree = dst.rootFree || null;
             this.modal.open = true;
+            this.refetchTargetFree();
+        },
+
+        /**
+         * Re-fetches free space for the currently-selected target root (which may differ
+         * from the destination panel's currently-displayed root). Hits /api/browse on the
+         * destination side at root=targetRoots[idx].idx with no path, just to read the
+         * rootFree field. Soft-fails — if the request bombs we leave the previous value
+         * (or null) and the modal just doesn't show the pre-flight strip.
+         */
+        async refetchTargetFree() {
+            const tgt = this.modal.targetRoots[this.modal.targetRootIdx];
+            if (!tgt) { this.modal.targetFree = null; return; }
+            const dst = this.modal.direction === 'toPeer' ? this.peer : this.local;
+            try {
+                const data = await dst.fetcher(`/api/browse-local?root=${tgt.idx}&path=`);
+                this.modal.targetFree = (data && data.rootFree) ? data.rootFree : null;
+            } catch (_) { /* swallow — pre-flight strip just won't show */ }
         },
 
         closeModal() {

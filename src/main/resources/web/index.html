@@ -282,6 +282,7 @@
                     <span class="field-label">Target root</span>
                     <select class="select"
                             x-model.number="modal.targetRootIdx"
+                            @change="refetchTargetFree()"
                             title="Receive roots only - this is where files will be written.">
                         <template x-for="(r, i) in modal.targetRoots" :key="r.kind + ':' + r.idx">
                             <option :value="i" x-text="r.name"></option>
@@ -324,6 +325,34 @@
                                x-model.number="modal.chunksPerFile">
                     </label>
                 </fieldset>
+
+                <!--
+                    Pre-flight (v0.3.1): show how much we're about to transfer vs how
+                    much free space the target root has. Surface a clear warning when the
+                    selection won't fit so the user doesn't kick off a doomed multi-hour
+                    transfer. Doesn't actually BLOCK submit — the user might know
+                    something about the FS that we don't (sparse files, dedup, etc) — it
+                    just steers them.
+                -->
+                <div class="modal-row pre-flight"
+                     :class="{ warn: modal.targetFree && modal.selectionBytes > modal.targetFree.usable }">
+                    <span class="field-label">Pre-flight</span>
+                    <span>
+                        <span x-text="modal.selectionFiles + ' files · ' + formatBytes(modal.selectionBytes)"></span>
+                        <template x-if="modal.targetFree">
+                            <span>
+                                → free on target:
+                                <strong x-text="formatBytes(modal.targetFree.usable)"></strong>
+                                /
+                                <span x-text="formatBytes(modal.targetFree.total)"></span>
+                                <template x-if="modal.targetFree && modal.selectionBytes > modal.targetFree.usable">
+                                    <strong class="failure"> · won't fit (short by
+                                        <span x-text="formatBytes(modal.selectionBytes - modal.targetFree.usable)"></span>)</strong>
+                                </template>
+                            </span>
+                        </template>
+                    </span>
+                </div>
 
                 <div class="modal-error" x-show="modal.error" x-text="modal.error"></div>
             </div>

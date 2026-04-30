@@ -251,6 +251,21 @@ body {
     flex-wrap: wrap;
 }
 .panel-footer strong { color: var(--fg); font-weight: 600; }
+
+/* Pre-flight strip in the Copy modal: shows selection-bytes vs target free.
+   .warn class flips the strip red when the selection wouldn't fit. */
+.modal-row.pre-flight {
+    background: var(--bg-3);
+    border-radius: 4px;
+    padding: 4px 8px;
+    margin: 6px 0;
+}
+.modal-row.pre-flight.warn {
+    background: rgba(176, 80, 80, 0.18);
+    color: #f0c8c8;
+}
+.modal-row.pre-flight strong { color: var(--fg); font-weight: 600; }
+.modal-row.pre-flight .failure { color: #ff8a8a; font-weight: 700; }
 .hint { color: var(--fg-dim); }
 
 /* ---------- Divider with copy buttons --------------------------------- */
