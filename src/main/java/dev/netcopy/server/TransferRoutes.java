@@ -85,25 +85,19 @@ public final class TransferRoutes {
             return;
         }
 
-        // Two ways to specify the manifest: an inlined object via "manifest" or by reference via
-        // "manifestId" + a registry — but the registry is on the source side, not ours, so the
-        // canonical path is to inline the JSON. A user that prefers manifestId can resolve it on
-        // the client and embed the resulting JSON.
+        // The manifest must be inlined: the registry is on the source side, not ours, so we
+        // can't resolve a bare manifestId. (We *used to* accept manifestId-only and silently
+        // synthesise an empty-entries manifest, which made transfers "start" with zero work
+        // and hang in the UI as active-forever. Big footgun, gone now.)
         String manifestJson;
         JsonNode manifestNode = root.get("manifest");
         if (manifestNode != null && manifestNode.isObject()) {
             manifestJson = manifestNode.toString();
         } else {
-            String manifestId = stringField(root, "manifestId");
-            if (manifestId == null) {
-                badRequest(ctx, "either 'manifest' object or 'manifestId' string is required");
-                return;
-            }
-            // The contract says the source peer holds the manifest; embed at least the id so the
-            // engine can quote it back on errors. Real-world flow: the UI fetches the manifest
-            // from the source via POST /api/manifest first and embeds the response here.
-            manifestJson = "{\"manifestId\":\"" + manifestId + "\",\"rootIdx\":0,"
-                + "\"totalBytes\":0,\"totalFiles\":0,\"entries\":[]}";
+            badRequest(ctx, "request body must contain a 'manifest' object "
+                + "(use the JSON returned by POST /api/manifest on the source side; "
+                + "manifestId-only is no longer accepted)");
+            return;
         }
 
         int targetRootIdx = intField(root, "targetRootIdx", 0);
