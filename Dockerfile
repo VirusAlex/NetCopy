@@ -35,7 +35,7 @@ FROM eclipse-temurin:25-jre-ubi10-minimal AS runtime
 LABEL org.opencontainers.image.title="NetCopy"
 LABEL org.opencontainers.image.description="Fast multi-stream file transfer between two trusted hosts in a LAN."
 LABEL org.opencontainers.image.source="https://github.com/VirusAlex/NetCopy"
-LABEL org.opencontainers.image.licenses="NOASSERTION"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # gosu lets the entrypoint chown the state dir as root and then drop privileges
 # to PUID:PGID before running java. See entrypoint.sh for the rationale.

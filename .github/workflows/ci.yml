@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
 
+# Cancel in-flight CI for the same ref when a newer commit lands. Saves runner
+# minutes on PR pushes; the in-progress run for the older SHA is moot.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
