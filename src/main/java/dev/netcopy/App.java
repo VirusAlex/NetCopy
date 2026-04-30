@@ -207,6 +207,21 @@ public final class App implements Callable<Integer> {
             "host", System.getProperty("user.name", "unknown")
         )));
 
+        // Peer self-description. UI calls this after the user types a peer's
+        // URL+token so it can learn the peer's TCP blob port (for protocol=tcp
+        // transfers) and the peer's hostname (for label / auto-naming). The
+        // endpoint sits behind the standard auth filter — peer's token must
+        // already be valid.
+        final int finalTcpPort = config.tcpPort();
+        app.get("/api/peer/info", ctx -> ctx.json(java.util.Map.of(
+            "hostname", System.getenv().getOrDefault("HOSTNAME",
+                          System.getProperty("user.name", "netcopy")),
+            "version", versionString(),
+            "tcpPort", finalTcpPort,
+            "sharedRootCount", config.sharedRoots().size(),
+            "receiveRootCount", config.receiveRoots().size()
+        )));
+
         BrowseRoutes.register(app, resolver);
         ManifestRoutes.register(app, resolver, manifestRegistry, planConfig);
         BlobHttpRoutes.register(app, resolver, manifestRegistry::get);
