@@ -277,6 +277,11 @@ function dualBrowser() {
                         files: m.fileParallelism,
                         chunksPerFile: m.chunksPerFile,
                     },
+                    // v0.4.0+ backend requires this flag echoed in the body when conflict
+                    // policy is "overwrite" — UI checkbox alone is no longer enough. We send
+                    // exactly what the user ticked; for any other policy the field is ignored.
+                    acknowledgeOverwrite:
+                        m.conflictPolicy === 'overwrite' && m.overwriteConfirm === true,
                 };
 
                 const targetCall = (m.direction === 'toPeer')

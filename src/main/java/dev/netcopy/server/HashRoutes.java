@@ -257,7 +257,7 @@ public final class HashRoutes {
      * underneath us (in which case the cache is left untouched).
      */
     private static byte[] computeHash(Path absPath, long expectedSize, long expectedMtime) {
-        try (FileChannel ch = FileChannel.open(absPath, StandardOpenOption.READ)) {
+        try (FileChannel ch = FileChannel.open(absPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             // Re-stat under the open channel to make the (size, mtime) check race-tight.
             BasicFileAttributes attrs =
                 Files.readAttributes(absPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);

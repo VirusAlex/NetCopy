@@ -16,8 +16,10 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
@@ -143,7 +145,18 @@ public final class BlobHttpRoutes {
             ctx.status(HttpStatus.NOT_FOUND).result("file not found in manifest");
             return;
         }
-        if (!Files.isRegularFile(absPath)) {
+        // Symlink-safe regular-file check. Files.isRegularFile follows symlinks by default; an
+        // attacker who can plant a symlink inside the shared root pointing outside it could
+        // serve out-of-root bytes. NOFOLLOW_LINKS plus a toRealPath() containment re-check
+        // closes both that and the intermediate-directory-symlink case.
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(absPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException ioe) {
+            ctx.status(HttpStatus.NOT_FOUND).result("file not found on disk");
+            return;
+        }
+        if (!attrs.isRegularFile()) {
             ctx.status(HttpStatus.NOT_FOUND).result("file not found on disk");
             return;
         }
@@ -152,7 +165,7 @@ public final class BlobHttpRoutes {
         // Defensive: if the manifest is stale wrt the on-disk size, prefer the actual size for
         // range validation so we never read past EOF. (Reading past EOF would be caught by
         // FileChannel anyway, but failing fast with a clean 416 is friendlier to the client.)
-        long actualSize = Files.size(absPath);
+        long actualSize = attrs.size();
         if (actualSize != fileSize) {
             log.warn("blob: manifest size {} differs from on-disk size {} for {}",
                      fileSize, actualSize, absPath);
@@ -180,7 +193,7 @@ public final class BlobHttpRoutes {
         // Two-pass design: hash first so we can put the digest in a regular response header
         // *before* writing the body. See class javadoc for the rationale.
         String chunkHashHex;
-        try (FileChannel ch = FileChannel.open(absPath, StandardOpenOption.READ)) {
+        try (FileChannel ch = FileChannel.open(absPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             chunkHashHex = computeRangeHashHex(ch, range.start(), contentLength);
         }
 
@@ -202,7 +215,7 @@ public final class BlobHttpRoutes {
             // Nothing to write; headers carry full information.
             return;
         }
-        try (FileChannel ch = FileChannel.open(absPath, StandardOpenOption.READ);
+        try (FileChannel ch = FileChannel.open(absPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
              OutputStream out = ctx.outputStream();
              WritableByteChannel sink = Channels.newChannel(out)) {
             long position = range.start();

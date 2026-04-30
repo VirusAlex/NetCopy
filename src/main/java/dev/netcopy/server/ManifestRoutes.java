@@ -11,6 +11,10 @@ import io.javalin.http.HttpStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -110,17 +114,31 @@ public final class ManifestRoutes {
             return;
         }
         java.nio.file.Path sharedRoot = resolver.sharedRoot(rootIdx);
-        // Path-traversal guard: every entry's relPath must resolve under the sharedRoot.
-        // PathResolver.resolve throws SecurityException on traversal — we surface that as 400.
+        // Path-traversal + symlink guard. PathResolver.resolve is purely lexical (it does NOT
+        // consult the FS), so a relPath that traverses a symlink which points outside the
+        // sharedRoot would pass that check and then be served by /api/blob's FileChannel.open.
+        // We close the gap here: every FILE entry must, on disk and seen with NOFOLLOW_LINKS,
+        // be a regular file that resolves to inside the sharedRoot via Path.toRealPath() (which
+        // DOES walk symlinks and we then re-verify containment). DIR / SYMLINK entries are
+        // accepted as before — they are not directly read out by the data plane.
         if (manifest.entries() != null) {
+            java.nio.file.Path absRoot = sharedRoot.toAbsolutePath().normalize();
             for (Manifest.Entry e : manifest.entries()) {
                 String rel = e.relPath();
                 if (rel == null) continue;
+                java.nio.file.Path absPath;
                 try {
-                    resolver.resolve(sharedRoot, rel);
+                    absPath = resolver.resolve(sharedRoot, rel);
                 } catch (SecurityException | IllegalArgumentException sec) {
                     badRequest(ctx, "entry rejected: " + rel + " — " + sec.getMessage());
                     return;
+                }
+                if (e.type() == Manifest.EntryType.FILE) {
+                    if (!verifyFileEntry(absPath, absRoot)) {
+                        badRequest(ctx, "entry rejected: " + rel
+                            + " — not a regular file under the shared root, or symlink-traversed");
+                        return;
+                    }
                 }
             }
         }
@@ -210,6 +228,28 @@ public final class ManifestRoutes {
         registry.store(manifest);
         ctx.status(HttpStatus.OK);
         ctx.json(manifest);
+    }
+
+    /**
+     * Returns true iff {@code absPath} is, on the filesystem, a regular file (not a symlink, not
+     * a directory, not a special file) AND its real path (via {@link java.nio.file.Path#toRealPath})
+     * still starts with {@code absRoot}. The combination defends against both "FILE entry that
+     * is actually a symlink to outside" and "FILE entry that traverses an intermediate-directory
+     * symlink to outside the shared root". Non-existent files return false.
+     */
+    private static boolean verifyFileEntry(java.nio.file.Path absPath, java.nio.file.Path absRoot) {
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(
+                absPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) return false;
+            // toRealPath follows symlinks anywhere along the path. If the real path no longer
+            // sits under the shared root, the entry traversed a symlink-to-outside.
+            java.nio.file.Path real = absPath.toRealPath();
+            return real.startsWith(absRoot);
+        } catch (IOException ex) {
+            // File missing / permission denied / FS error — refuse.
+            return false;
+        }
     }
 
     private static void badRequest(Context ctx, String message) {

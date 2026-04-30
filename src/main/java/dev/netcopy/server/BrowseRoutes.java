@@ -255,6 +255,15 @@ public final class BrowseRoutes {
      * directory: counts every regular file under it (recursively, NOFOLLOW_LINKS) and sums
      * their sizes. Symlinks and other non-regular entries are skipped from the totals — they
      * don't carry transferable bytes in our model.
+     *
+     * <p>Walk is bounded:
+     * <ul>
+     *   <li>{@link Files#walk} without {@code FOLLOW_LINKS} — symlinks are reported but not
+     *       descended into. Eliminates the "symlink inside the shared root points to /" class
+     *       of attacks where one stats request would walk the entire host filesystem.</li>
+     *   <li>{@code maxDepth = 32} — well above any realistic transfer hierarchy and bounds
+     *       worst-case walk time on pathological trees.</li>
+     * </ul>
      */
     private static long[] aggregatePathStats(Path path) throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(
@@ -267,7 +276,7 @@ public final class BrowseRoutes {
         }
         long files = 0L;
         long bytes = 0L;
-        try (java.util.stream.Stream<Path> walk = Files.walk(path, java.nio.file.FileVisitOption.FOLLOW_LINKS)) {
+        try (java.util.stream.Stream<Path> walk = Files.walk(path, MAX_STATS_DEPTH)) {
             for (java.util.Iterator<Path> it = walk.iterator(); it.hasNext(); ) {
                 Path p = it.next();
                 BasicFileAttributes a;
@@ -284,6 +293,11 @@ public final class BrowseRoutes {
         }
         return new long[]{files, bytes};
     }
+
+    /** Cap on directory-walk depth for {@code POST /api/browse/stats}. 32 levels is well above
+     *  any realistic transfer tree (Linux PATH_MAX gets hit long before this matters) but
+     *  bounds worst-case walk time on pathological / circular layouts. */
+    private static final int MAX_STATS_DEPTH = 32;
 
     /** Best-effort {@code FileStore} stats for {@code root}. Returns {@code null} on
      *  failure — callers omit the field. */
