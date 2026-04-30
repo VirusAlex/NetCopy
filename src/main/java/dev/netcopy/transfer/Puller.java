@@ -594,7 +594,17 @@ final class Puller {
 
     private JobState persistTerminal(JobState job, JobState.JobLifecycle target) {
         long now = System.currentTimeMillis();
-        Long completedAt = (target == JobState.JobLifecycle.COMPLETED) ? now : job.completedAt();
+        // NB: spelled out as an if/else (rather than a ternary) because a ternary mixing a
+        // primitive `long` with a boxed `Long` triggers JLS §15.25.2 numeric promotion, which
+        // unboxes the `Long` operand. When `job.completedAt()` is null (the normal case until
+        // the job actually completes), that auto-unboxing throws NullPointerException — which is
+        // exactly the bug that left transfers stuck in PLANNED.
+        Long completedAt;
+        if (target == JobState.JobLifecycle.COMPLETED) {
+            completedAt = now;
+        } else {
+            completedAt = job.completedAt();
+        }
         JobState updated = new JobState(
             job.id(), job.direction(), job.peerUrl(), job.peerTcpPort(), job.protocol(),
             job.manifestJson(), job.targetRootIdx(), job.targetSubdir(),

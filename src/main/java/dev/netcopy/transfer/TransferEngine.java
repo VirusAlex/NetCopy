@@ -395,7 +395,17 @@ public final class TransferEngine implements AutoCloseable {
 
     private static JobState withState(JobState job, JobState.JobLifecycle state) {
         long now = System.currentTimeMillis();
-        Long completedAt = (state == JobState.JobLifecycle.COMPLETED) ? now : job.completedAt();
+        // NB: spelled out as an if/else (rather than a ternary) because a ternary mixing a
+        // primitive `long` with a boxed `Long` triggers JLS §15.25.2 numeric promotion, which
+        // unboxes the `Long` operand. When `job.completedAt()` is null (the normal case for any
+        // non-COMPLETED transition), that auto-unboxing throws NullPointerException — which is
+        // exactly what left the fallback in launch() unable to mark jobs FAILED.
+        Long completedAt;
+        if (state == JobState.JobLifecycle.COMPLETED) {
+            completedAt = now;
+        } else {
+            completedAt = job.completedAt();
+        }
         return new JobState(
             job.id(), job.direction(), job.peerUrl(), job.peerTcpPort(), job.protocol(),
             job.manifestJson(), job.targetRootIdx(), job.targetSubdir(),
