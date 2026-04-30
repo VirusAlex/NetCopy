@@ -958,7 +958,8 @@ final class Puller {
             job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
             target,
             job.createdAt(), now, completedAt,
-            job.totalDurationMs(), job.avgThroughputBps()
+            job.totalDurationMs(), job.avgThroughputBps(),
+            JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
         );
         try {
             jobStore.save(updated);
@@ -976,7 +977,8 @@ final class Puller {
             job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
             JobState.JobLifecycle.COMPLETED,
             job.createdAt(), now, now,
-            durationMs, avgBps
+            durationMs, avgBps,
+            JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
         );
     }
 

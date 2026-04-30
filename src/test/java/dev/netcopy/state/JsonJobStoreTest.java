@@ -40,7 +40,8 @@ class JsonJobStoreTest {
             createdAt,
             null,
             null,
-            null
+            null,
+            JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
         );
     }
 
@@ -97,7 +98,8 @@ class JsonJobStoreTest {
             5_000L,
             5_000L,
             4_000L,
-            123_456L
+            123_456L,
+            JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
         );
         store.save(mutated);
 
@@ -216,7 +218,8 @@ class JsonJobStoreTest {
                 current.fileParallelism(), current.chunksPerFile(),
                 JobState.JobLifecycle.RUNNING,
                 current.createdAt(), current.updatedAt() + 100,
-                current.completedAt(), current.totalDurationMs(), current.avgThroughputBps()
+                current.completedAt(), current.totalDurationMs(), current.avgThroughputBps(),
+                JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
             );
             store.save(next);
         }

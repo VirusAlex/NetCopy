@@ -362,7 +362,8 @@ public final class FileSidecarStore implements SidecarStore {
             source.mtime(),
             plan.size(),
             List.copyOf(plan),
-            source.expectedHash() == null ? null : source.expectedHash().clone()
+            source.expectedHash() == null ? null : source.expectedHash().clone(),
+            SidecarMeta.CURRENT_SCHEMA_VERSION
         );
         writeMetaFresh(metaPath, meta);
 
@@ -506,6 +507,9 @@ public final class FileSidecarStore implements SidecarStore {
         public int chunkCount;
         public List<ChunkJson> plan;
         public String expectedHashHex;
+        /** v0.4.0+ field. Absent in legacy files (Jackson defaults to 0); we treat 0 as
+         *  schema 1 in toMeta() because pre-schema files used the layout that became schema 1. */
+        public int schemaVersion;
 
         static MetaJson from(SidecarMeta m) {
             MetaJson j = new MetaJson();
@@ -517,6 +521,9 @@ public final class FileSidecarStore implements SidecarStore {
             j.expectedHashHex = m.expectedHash() == null
                 ? null
                 : HexFormat.of().formatHex(m.expectedHash());
+            j.schemaVersion = m.schemaVersion() == 0
+                ? SidecarMeta.CURRENT_SCHEMA_VERSION
+                : m.schemaVersion();
             return j;
         }
 
@@ -527,7 +534,14 @@ public final class FileSidecarStore implements SidecarStore {
             byte[] hash = expectedHashHex == null
                 ? null
                 : HexFormat.of().parseHex(expectedHashHex);
-            return new SidecarMeta(relPath, size, sourceMtime, chunkCount, chunks, hash);
+            int sv = schemaVersion == 0 ? 1 : schemaVersion;
+            if (sv > SidecarMeta.CURRENT_SCHEMA_VERSION) {
+                throw new IllegalStateException(
+                    "sidecar meta.json schemaVersion " + sv + " > supported "
+                        + SidecarMeta.CURRENT_SCHEMA_VERSION
+                        + " (file written by a newer NetCopy release; refuse to interpret)");
+            }
+            return new SidecarMeta(relPath, size, sourceMtime, chunkCount, chunks, hash, sv);
         }
     }
 

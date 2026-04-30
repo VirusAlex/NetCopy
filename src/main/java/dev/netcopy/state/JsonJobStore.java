@@ -74,7 +74,8 @@ public final class JsonJobStore implements JobStore {
                 job.updatedAt(),
                 job.completedAt(),
                 job.totalDurationMs(),
-                job.avgThroughputBps()
+                job.avgThroughputBps(),
+                JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
             );
         writeAtomic(withId);
         return id;
@@ -89,7 +90,16 @@ public final class JsonJobStore implements JobStore {
         }
         try {
             byte[] bytes = Files.readAllBytes(file);
-            return Optional.of(mapper.readValue(bytes, JobState.class));
+            JobState job = mapper.readValue(bytes, JobState.class);
+            if (job.schemaVersion() > JobState.CURRENT_SCHEMA_VERSION) {
+                // See loadFile() for rationale.
+                org.slf4j.LoggerFactory.getLogger(JsonJobStore.class).warn(
+                    "Refusing to load job {}: schemaVersion {} > supported {} "
+                        + "(file written by a newer NetCopy release; downgrade is unsafe).",
+                    id, job.schemaVersion(), JobState.CURRENT_SCHEMA_VERSION);
+                return Optional.empty();
+            }
+            return Optional.of(job);
         } catch (NoSuchFileException nsfe) {
             return Optional.empty();
         } catch (IOException e) {
@@ -140,7 +150,18 @@ public final class JsonJobStore implements JobStore {
     private Optional<JobState> loadFile(Path file) {
         try {
             byte[] bytes = Files.readAllBytes(file);
-            return Optional.of(mapper.readValue(bytes, JobState.class));
+            JobState job = mapper.readValue(bytes, JobState.class);
+            if (job.schemaVersion() > JobState.CURRENT_SCHEMA_VERSION) {
+                // Future-format file. Refuse to interpret — the schema may have changed
+                // semantics in incompatible ways (e.g. a field with a new meaning).
+                // Listing skips this entry; resume won't touch it; nothing is destroyed.
+                org.slf4j.LoggerFactory.getLogger(JsonJobStore.class).warn(
+                    "Refusing to load job {}: schemaVersion {} > supported {} "
+                        + "(file written by a newer NetCopy release; downgrade is unsafe).",
+                    file.getFileName(), job.schemaVersion(), JobState.CURRENT_SCHEMA_VERSION);
+                return Optional.empty();
+            }
+            return Optional.of(job);
         } catch (IOException e) {
             // Skip unreadable/corrupt entries rather than failing listAll().
             return Optional.empty();

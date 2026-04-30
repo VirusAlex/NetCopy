@@ -66,7 +66,8 @@ public final class ResumeManager {
                 job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
                 JobState.JobLifecycle.PAUSED,
                 job.createdAt(), now, job.completedAt(),
-                job.totalDurationMs(), job.avgThroughputBps()
+                job.totalDurationMs(), job.avgThroughputBps(),
+                JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
             );
             try {
                 jobStore.save(paused);
