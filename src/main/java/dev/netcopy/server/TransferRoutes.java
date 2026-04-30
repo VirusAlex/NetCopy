@@ -142,6 +142,8 @@ public final class TransferRoutes {
             return;
         }
 
+        log.info("created transfer {} (protocol={}, peer={} tcpPort={}, targetRoot=#{} subdir='{}')",
+                 id, protocol, peerUrl, peerTcpPort, targetRootIdx, targetSubdir);
         ctx.status(HttpStatus.OK);
         ctx.json(Map.of("transferId", id, "state", "running"));
     }

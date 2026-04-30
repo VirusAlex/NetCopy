@@ -305,8 +305,15 @@ document.addEventListener('alpine:init', () => {
                 // Don't clobber WS-driven progress with stale data: only
                 // adopt fields where the server's snapshot is newer or we
                 // have nothing yet.
-                t.state = s.state || t.state;
-                t.protocol = s.protocol || t.protocol;
+                // Lowercase the wire values defensively — older server
+                // builds emitted enum-name casing ("RUNNING"/"TCP") which
+                // the activeTransfers() filter ('running'/'tcp') silently
+                // rejected, leaving every transfer stuck displayed as
+                // "planned". @JsonValue on the enum fixes this server-side
+                // for v0.1.6+; the lowercase here keeps mixed-version
+                // setups sane during a rolling upgrade.
+                if (s.state)    t.state    = String(s.state).toLowerCase();
+                if (s.protocol) t.protocol = String(s.protocol).toLowerCase();
                 t.totalBytes = s.totalBytes ?? t.totalBytes;
                 t.totalFiles = s.totalFiles ?? t.totalFiles;
                 if (s.bytesDone != null && s.bytesDone >= (t.bytesDone || 0)) {

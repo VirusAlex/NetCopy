@@ -153,6 +153,8 @@ public final class TransferEngine implements AutoCloseable {
             null
         );
         jobStore.create(job);
+        log.info("engine.start: created job {} (protocol={}, peerUrl={}, tcpPort={})",
+                 id, req.protocol(), req.peerUrl(), req.peerTcpPort());
         launch(job, req.peerToken());
         return id;
     }
@@ -171,6 +173,7 @@ public final class TransferEngine implements AutoCloseable {
             bus,
             resolver,
             hashCache);
+        log.info("engine.launch: submitting puller for job {}", job.id());
         Future<?> future = jobExecutor.submit(() -> {
             try {
                 puller.run();

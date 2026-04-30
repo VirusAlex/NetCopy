@@ -202,6 +202,7 @@ final class TcpConnectionPool implements AutoCloseable {
     // --------------------------------------------------------------------------------------------
 
     private SocketChannel openAndHandshake() throws IOException {
+        log.info("tcp pool: connecting to {}:{} (HELLO handshake)", peerHost, peerPort);
         SocketChannel sc = SocketChannel.open();
         boolean ok = false;
         try {
