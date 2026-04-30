@@ -107,9 +107,22 @@ public final class ChunkBitmap {
      * @throws IllegalStateException if the bitmap was constructed without a backing file
      */
     public synchronized void flush() {
+        write();
+        force();
+    }
+
+    /**
+     * Writes the bitmap bytes to disk via positional {@link FileChannel#write} but does NOT
+     * fsync. Used by the batched-flush path in {@link FileSidecarStore}: chunks.bitmap is
+     * rewritten on every {@code markChunkDone}, but the durability fence is amortised across
+     * a batch. {@link #force()} must be called separately for the bytes to survive a crash.
+     *
+     * @throws IllegalStateException if the bitmap was constructed without a backing file
+     */
+    public synchronized void write() {
         if (file == null) {
             throw new IllegalStateException(
-                "ChunkBitmap has no backing file; flush() requires a file-bound instance");
+                "ChunkBitmap has no backing file; write() requires a file-bound instance");
         }
         try {
             if (channel == null || !channel.isOpen()) {
@@ -127,9 +140,30 @@ public final class ChunkBitmap {
                 }
                 pos += written;
             }
+        } catch (IOException e) {
+            throw new UncheckedIOException("failed to write chunks.bitmap to " + file, e);
+        }
+    }
+
+    /**
+     * Fsyncs the bitmap channel without rewriting bytes. No-op if {@link #write()} has never
+     * been called (channel still {@code null}); a future {@link #write()} or {@link #flush()}
+     * will open the channel as needed.
+     *
+     * @throws IllegalStateException if the bitmap was constructed without a backing file
+     */
+    public synchronized void force() {
+        if (file == null) {
+            throw new IllegalStateException(
+                "ChunkBitmap has no backing file; force() requires a file-bound instance");
+        }
+        if (channel == null || !channel.isOpen()) {
+            return;
+        }
+        try {
             channel.force(false);
         } catch (IOException e) {
-            throw new UncheckedIOException("failed to flush chunks.bitmap to " + file, e);
+            throw new UncheckedIOException("failed to fsync chunks.bitmap " + file, e);
         }
     }
 

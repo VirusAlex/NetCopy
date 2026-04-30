@@ -130,7 +130,31 @@
             </div>
         </div>
         <div class="panel-footer">
-            <span class="hint" x-text="local.selection.length + ' selected'"></span>
+            <!--
+                Selection summary (v0.3.1+): "N selected · X files · Y total". Files counts
+                recursive content of selected directories (fetched on demand from
+                /api/browse/stats) so the user knows how much they're about to transfer
+                before clicking Copy. Disk-free for the current root is shown to the right
+                as "Free: 5 TB / 7 TB" — particularly useful in receive-root panels.
+            -->
+            <span class="hint">
+                <span x-text="local.selection.length + ' selected'"></span>
+                <template x-if="local.selection.length > 0">
+                    <span>
+                        ·
+                        <span x-text="local.selectedFiles + ' files'"></span>
+                        ·
+                        <strong x-text="formatBytes(local.selectedBytes)"></strong>
+                    </span>
+                </template>
+            </span>
+            <span class="panel-footer-spacer" style="flex:1"></span>
+            <span class="hint" x-show="local.rootFree">
+                free:
+                <strong x-text="local.rootFree ? formatBytes(local.rootFree.usable) : ''"></strong>
+                /
+                <span x-text="local.rootFree ? formatBytes(local.rootFree.total) : ''"></span>
+            </span>
         </div>
     </section>
 
@@ -209,7 +233,25 @@
             </div>
         </div>
         <div class="panel-footer">
-            <span class="hint" x-text="peer.selection.length + ' selected'"></span>
+            <!-- Mirrors the local panel — see its footer for the rationale. -->
+            <span class="hint">
+                <span x-text="peer.selection.length + ' selected'"></span>
+                <template x-if="peer.selection.length > 0">
+                    <span>
+                        ·
+                        <span x-text="peer.selectedFiles + ' files'"></span>
+                        ·
+                        <strong x-text="formatBytes(peer.selectedBytes)"></strong>
+                    </span>
+                </template>
+            </span>
+            <span class="panel-footer-spacer" style="flex:1"></span>
+            <span class="hint" x-show="peer.rootFree">
+                free:
+                <strong x-text="peer.rootFree ? formatBytes(peer.rootFree.usable) : ''"></strong>
+                /
+                <span x-text="peer.rootFree ? formatBytes(peer.rootFree.total) : ''"></span>
+            </span>
         </div>
     </section>
 
@@ -240,6 +282,7 @@
                     <span class="field-label">Target root</span>
                     <select class="select"
                             x-model.number="modal.targetRootIdx"
+                            @change="refetchTargetFree()"
                             title="Receive roots only - this is where files will be written.">
                         <template x-for="(r, i) in modal.targetRoots" :key="r.kind + ':' + r.idx">
                             <option :value="i" x-text="r.name"></option>
@@ -282,6 +325,34 @@
                                x-model.number="modal.chunksPerFile">
                     </label>
                 </fieldset>
+
+                <!--
+                    Pre-flight (v0.3.1): show how much we're about to transfer vs how
+                    much free space the target root has. Surface a clear warning when the
+                    selection won't fit so the user doesn't kick off a doomed multi-hour
+                    transfer. Doesn't actually BLOCK submit — the user might know
+                    something about the FS that we don't (sparse files, dedup, etc) — it
+                    just steers them.
+                -->
+                <div class="modal-row pre-flight"
+                     :class="{ warn: modal.targetFree && modal.selectionBytes > modal.targetFree.usable }">
+                    <span class="field-label">Pre-flight</span>
+                    <span>
+                        <span x-text="modal.selectionFiles + ' files · ' + formatBytes(modal.selectionBytes)"></span>
+                        <template x-if="modal.targetFree">
+                            <span>
+                                → free on target:
+                                <strong x-text="formatBytes(modal.targetFree.usable)"></strong>
+                                /
+                                <span x-text="formatBytes(modal.targetFree.total)"></span>
+                                <template x-if="modal.targetFree && modal.selectionBytes > modal.targetFree.usable">
+                                    <strong class="failure"> · won't fit (short by
+                                        <span x-text="formatBytes(modal.selectionBytes - modal.targetFree.usable)"></span>)</strong>
+                                </template>
+                            </span>
+                        </template>
+                    </span>
+                </div>
 
                 <div class="modal-error" x-show="modal.error" x-text="modal.error"></div>
             </div>
@@ -535,7 +606,17 @@
                     <div class="detail-files">
                         <template x-for="f in ($store.app.selectedTransfer().files || [])" :key="f.id">
                             <div class="detail-file-row" :class="'file-state-' + (f.state || 'pending')">
-                                <span class="file-state-badge" x-text="f.state || 'pending'"></span>
+                                <!--
+                                    Badge doubles as an in-place progress bar: --progress drives a
+                                    hard-stop linear-gradient (see .file-state-badge in style.css)
+                                    so the colored fill grows left-to-right with the file's
+                                    download bytes (blue) or verify bytes (gold). Helps the user
+                                    see verifying-phase progress on multi-GiB files where the
+                                    SHA-256 pass takes 80–160 s on HDD.
+                                -->
+                                <span class="file-state-badge"
+                                      :style="`--progress: ${fileBadgeProgress(f)}%`"
+                                      x-text="f.state || 'pending'"></span>
                                 <span class="file-rel" x-text="f.relPath" :title="f.relPath"></span>
                                 <span class="file-size" x-text="formatBytes(f.bytesDone) + ' / ' + formatBytes(f.size)"></span>
                                 <span class="file-pct"
