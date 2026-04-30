@@ -366,12 +366,33 @@ document.addEventListener('alpine:init', () => {
                 t.state === 'completed' || t.state === 'failed' || t.state === 'cancelled');
         },
 
-        clearCompleted() {
+        async clearCompleted() {
+            const terminals = this.transfers.filter(t =>
+                t.state === 'completed' || t.state === 'failed' || t.state === 'cancelled');
+            await Promise.all(terminals.map(t => this._deleteRemote(t).catch(() => {})));
             this.transfers = this.transfers.filter(t =>
                 !(t.state === 'completed' || t.state === 'failed' || t.state === 'cancelled'));
         },
-        dismiss(id) {
-            this.transfers = this.transfers.filter(t => t.id !== id);
+        async dismiss(id) {
+            const t = this.transfers.find(x => x.id === id);
+            // Optimistic removal so the card disappears immediately. The poll loop would
+            // re-add it within 5 s if the backend still has the job json on disk, so we
+            // also fire DELETE /api/transfers/{id} on the owning host. That endpoint
+            // refuses non-terminal jobs (409) — for those we silently keep the card off
+            // the UI for this session but accept that a refresh will bring it back.
+            this.transfers = this.transfers.filter(x => x.id !== id);
+            if (t) {
+                try { await this._deleteRemote(t); } catch (_) { /* already optimistically removed */ }
+            }
+        },
+
+        _deleteRemote(t) {
+            // Route the DELETE to the node that owns this transfer's puller. Default to
+            // local for legacy entries with no host tag.
+            const path = `/api/transfers/${encodeURIComponent(t.id)}`;
+            return (t.host === 'peer')
+                ? this.apiPeer(path,  { method: 'DELETE' })
+                : this.apiLocal(path, { method: 'DELETE' });
         },
 
         // ---- periodic poller -------------------------------------------

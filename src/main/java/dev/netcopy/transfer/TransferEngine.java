@@ -264,6 +264,37 @@ public final class TransferEngine implements AutoCloseable {
         h.puller.requestCancel();
     }
 
+    /**
+     * Removes a terminal job from the persistent store so the UI can dismiss it permanently.
+     *
+     * <p>Only {@code COMPLETED} / {@code FAILED} / {@code CANCELLED} jobs may be dismissed —
+     * attempting to dismiss a {@code RUNNING}, {@code PAUSED} or {@code PLANNED} job throws
+     * {@link IllegalStateException} so the caller can map it to a 409 / 400 response. Sidecar
+     * directories under the receive root are intentionally NOT touched: those belong to the
+     * user and stay around for resume / forensic reasons.
+     *
+     * @return {@code true} if the job existed and was removed, {@code false} if no such id was
+     *         in the store (idempotent — repeated calls quietly return false).
+     * @throws IllegalStateException if the job is in a non-terminal lifecycle.
+     */
+    public boolean dismiss(String jobId) {
+        Objects.requireNonNull(jobId, "jobId");
+        Optional<JobState> opt = jobStore.load(jobId);
+        if (opt.isEmpty()) {
+            return false;
+        }
+        JobState job = opt.get();
+        switch (job.state()) {
+            case COMPLETED, FAILED, CANCELLED -> { /* terminal — fall through */ }
+            default -> throw new IllegalStateException(
+                "cannot dismiss non-terminal job " + jobId + " (state=" + job.state() + ")");
+        }
+        // Drop the in-memory handle if the puller already exited but the slot is still around.
+        handles.remove(jobId);
+        jobStore.delete(jobId);
+        return true;
+    }
+
     /** Returns a status snapshot for {@code jobId} or {@link Optional#empty()} if unknown. */
     public Optional<TransferStatus> status(String jobId) {
         Objects.requireNonNull(jobId, "jobId");

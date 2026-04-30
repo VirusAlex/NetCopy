@@ -93,7 +93,10 @@ public final class ChunkWorker {
                 byte[] hash = puller.pullChunk(
                     manifestId, fileId, chunk.offset(), chunk.len(), s.channel());
                 sidecarStore.markChunkDone(s, chunkIdx, hash);
-                meter.onBytes(chunk.len());
+                // Throughput is now metered live by the BlobPuller's bytes-observer
+                // (see Puller#createBlobPuller). We used to call meter.onBytes(chunk.len())
+                // once here on success, which made currentBps spike to 32-64 MB/s every
+                // ~40 s and read 0 the rest of the time — fine for avg, useless for the UI.
                 bus.publish(new ProgressEvent.ChunkCompleted(
                     transferId,
                     System.currentTimeMillis(),

@@ -13,6 +13,7 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.SocketChannel;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiConsumer;
 
 /**
  * TCP-flavoured {@link BlobPuller}. Maintains a {@link TcpConnectionPool} of long-lived sockets
@@ -44,7 +45,29 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
 
+    /** Observer that does nothing — used when callers don't supply one (tests, defaults). */
+    private static final BiConsumer<String, Long> NO_OP_OBSERVER = (fileId, delta) -> { };
+
     private final TcpConnectionPool pool;
+
+    /**
+     * Receives every batch of bytes as it arrives off the wire, BEFORE the chunk is verified or
+     * committed. The first arg is the {@code fileId} from {@link #pullChunk}; the second is the
+     * size of the {@link Frame.Data} frame's payload in bytes. Called once per inbound DATA
+     * frame, on whichever thread is driving {@link #pullChunk}. Implementations must be cheap
+     * and exception-safe.
+     *
+     * <p>Used by the {@link Puller}-side wiring to feed the live throughput meter and the
+     * per-file {@code bytesDone} counter as bytes flow, instead of in chunky bursts at
+     * {@link ChunkWorker} completion. This is what makes the UI's "current throughput"
+     * non-zero and the progress bar move during the first chunk's lifetime.
+     *
+     * <p>NOTE on retries: on transport / hash failures, the {@link ChunkWorker} re-pulls the
+     * same byte range; the observer will be invoked twice for the failed-then-succeeded bytes,
+     * so a downstream {@code fileProgress.bytesDone} accumulator may overshoot the file size.
+     * Callers that care should clamp.
+     */
+    private final BiConsumer<String, Long> bytesObserver;
 
     /**
      * @param peerHost     hostname or IPv4/IPv6 literal of the peer's blob-data endpoint
@@ -54,7 +77,17 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
      *                     job's {@code chunksPerFile} parallelism
      */
     public TcpBlobPuller(String peerHost, int peerTcpPort, String token, int poolSize) {
+        this(peerHost, peerTcpPort, token, poolSize, NO_OP_OBSERVER);
+    }
+
+    /**
+     * Variant that wires up a per-frame {@code bytesObserver}. See {@link #bytesObserver} for
+     * the contract.
+     */
+    public TcpBlobPuller(String peerHost, int peerTcpPort, String token, int poolSize,
+                         BiConsumer<String, Long> bytesObserver) {
         this.pool = new TcpConnectionPool(peerHost, peerTcpPort, token, poolSize);
+        this.bytesObserver = bytesObserver != null ? bytesObserver : NO_OP_OBSERVER;
     }
 
     @Override
@@ -130,6 +163,14 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
                     writeAt(partialChannel, ByteBuffer.wrap(body), offset + received);
                     hasher.update(body, 0, body.length);
                     received += body.length;
+                    // Live progress signal — fed BEFORE we commit the chunk so the UI's
+                    // throughput meter and per-file bytesDone update mid-chunk instead of
+                    // in 32 MB bursts every ~40 s.
+                    try {
+                        bytesObserver.accept(fileId, (long) body.length);
+                    } catch (RuntimeException ignored) {
+                        // Observer must not break the puller; swallow.
+                    }
                 } else if (next instanceof Frame.DataEnd end) {
                     if (end.reqId() != reqId) {
                         throw new IOException(

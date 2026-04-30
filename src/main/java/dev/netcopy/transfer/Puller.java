@@ -512,9 +512,10 @@ final class Puller {
                         chunkLimit.acquire();
                         try {
                             worker.execute(sidecar, entry.id(), c.idx());
-                            // Update bytes-done for status; chunk worker has already accounted bytes for
-                            // throughput. addBytesDone is atomic across concurrent chunk workers.
-                            addBytesDone(entry, c.len());
+                            // bytesDone is now updated incrementally by the BlobPuller's
+                            // bytes-observer wired up in createBlobPuller; we used to add
+                            // chunk.len here on completion, which made the UI freeze for
+                            // ~40 s waiting for the first chunk to land.
                         } finally {
                             chunkLimit.release();
                         }
@@ -624,17 +625,45 @@ final class Puller {
     // ---------------------------------------------------------------------------------------------
 
     private BlobPuller createBlobPuller(JobState job) {
+        // Live-progress observer fired by the puller per inbound DATA frame / read() call.
+        // Feeds the throughput meter (so currentBps tracks the wire instead of jumping in
+        // chunk-completion bursts) and the per-file bytesDone counter (so the UI's progress
+        // bar moves during the first chunk's lifetime instead of staying at 0 for ~40 s).
+        // Retry caveat: ChunkWorker re-pulls the same range on hash/IO failure, so a chunk
+        // that succeeds on attempt 2 will have its bytes observed twice. addBytesDoneByFileId
+        // clamps at the file size to keep the UI sane.
+        java.util.function.BiConsumer<String, Long> bytesObserver = (fileId, delta) -> {
+            if (delta == null || delta <= 0L) return;
+            meter.onBytes(delta);
+            addBytesDoneByFileId(fileId, delta);
+        };
         return switch (job.protocol()) {
-            case HTTP -> new HttpBlobPuller(URI.create(job.peerUrl()), peerToken);
+            case HTTP -> new HttpBlobPuller(URI.create(job.peerUrl()), peerToken, bytesObserver);
             case TCP -> {
                 String host = URI.create(job.peerUrl()).getHost();
                 if (host == null) {
                     throw new IllegalArgumentException("peerUrl has no host: " + job.peerUrl());
                 }
                 yield new TcpBlobPuller(host, job.peerTcpPort(), peerToken,
-                    Math.max(1, job.chunksPerFile()));
+                    Math.max(1, job.chunksPerFile()), bytesObserver);
             }
         };
+    }
+
+    /** Adds {@code delta} bytes to the running total for {@code fileId}, clamped at the file's
+     *  declared size so retried chunks (which see their bytes observed more than once) don't
+     *  push the displayed progress past 100%. */
+    private void addBytesDoneByFileId(String fileId, long delta) {
+        if (fileId == null || delta <= 0L) return;
+        fileProgress.computeIfPresent(fileId, (k, prev) -> {
+            long cap = prev.size();
+            long target = Math.min(cap, prev.bytesDone() + delta);
+            if (target == prev.bytesDone()) {
+                return prev;
+            }
+            return new FileProgress(prev.fileId(), prev.relPath(), prev.size(),
+                                    target, prev.state(), prev.hashHex());
+        });
     }
 
     /**

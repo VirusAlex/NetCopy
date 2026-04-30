@@ -54,6 +54,7 @@ public final class TransferRoutes {
         app.post("/api/transfers/{id}/pause", ctx -> pause(ctx, engine));
         app.post("/api/transfers/{id}/resume", ctx -> resume(ctx, engine));
         app.post("/api/transfers/{id}/cancel", ctx -> cancel(ctx, engine));
+        app.delete("/api/transfers/{id}", ctx -> dismiss(ctx, engine));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -181,6 +182,32 @@ public final class TransferRoutes {
         String id = ctx.pathParam("id");
         engine.cancel(id);
         ctx.status(HttpStatus.NO_CONTENT);
+    }
+
+    /**
+     * Permanently removes a terminal-state job from the persistent store. The UI calls this so
+     * the user's "Dismiss" click sticks across container restarts (jobs live under
+     * {@code <state-dir>/jobs/}, which is typically a Docker named volume — without this they
+     * would be re-loaded on next boot and re-appear in the drawer via the polling refresh).
+     *
+     * <p>Maps to {@link TransferEngine#dismiss(String)} which only accepts terminal lifecycles.
+     * Non-terminal jobs return 409 so the UI can show a useful message; missing ids return 404
+     * (idempotent: calling Dismiss twice in a row returns 404 on the second attempt).
+     */
+    private static void dismiss(Context ctx, TransferEngine engine) {
+        String id = ctx.pathParam("id");
+        try {
+            boolean removed = engine.dismiss(id);
+            if (!removed) {
+                ctx.status(HttpStatus.NOT_FOUND);
+                ctx.json(Map.of("error", "not_found", "id", id));
+                return;
+            }
+            ctx.status(HttpStatus.NO_CONTENT);
+        } catch (IllegalStateException ex) {
+            ctx.status(HttpStatus.CONFLICT);
+            ctx.json(Map.of("error", "not_terminal", "id", id, "detail", ex.getMessage()));
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

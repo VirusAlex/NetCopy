@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 
 /**
  * HTTP/1.1 implementation of {@link BlobPuller}.
@@ -74,10 +75,15 @@ public final class HttpBlobPuller implements BlobPuller {
     /** Streaming I/O buffer; matches the server-side buffer for symmetry. */
     private static final int IO_BUFFER_BYTES = 64 * 1024;
 
+    /** Observer that does nothing — used when callers don't supply one (tests, defaults). */
+    private static final BiConsumer<String, Long> NO_OP_OBSERVER = (fileId, delta) -> { };
+
     private final URI peerBaseUrl;
     private final String token;
     private final HttpClient client;
     private final boolean ownsClient;
+    /** Per-frame bytes observer — see TcpBlobPuller for the contract. */
+    private final BiConsumer<String, Long> bytesObserver;
 
     private volatile boolean closed;
 
@@ -87,7 +93,7 @@ public final class HttpBlobPuller implements BlobPuller {
      * shut down by {@link #close()}.
      */
     public HttpBlobPuller(URI peerBaseUrl, String token) {
-        this(peerBaseUrl, token, defaultClient(), /* ownsClient */ true);
+        this(peerBaseUrl, token, defaultClient(), /* ownsClient */ true, NO_OP_OBSERVER);
     }
 
     /**
@@ -96,14 +102,25 @@ public final class HttpBlobPuller implements BlobPuller {
      * <em>borrowed</em> — {@link #close()} will not attempt to shut it down.
      */
     public HttpBlobPuller(URI peerBaseUrl, String token, HttpClient client) {
-        this(peerBaseUrl, token, client, /* ownsClient */ false);
+        this(peerBaseUrl, token, client, /* ownsClient */ false, NO_OP_OBSERVER);
     }
 
-    private HttpBlobPuller(URI peerBaseUrl, String token, HttpClient client, boolean ownsClient) {
+    /**
+     * Variant that wires up a per-frame {@code bytesObserver}. See {@code TcpBlobPuller} for the
+     * contract.
+     */
+    public HttpBlobPuller(URI peerBaseUrl, String token,
+                          BiConsumer<String, Long> bytesObserver) {
+        this(peerBaseUrl, token, defaultClient(), /* ownsClient */ true, bytesObserver);
+    }
+
+    private HttpBlobPuller(URI peerBaseUrl, String token, HttpClient client, boolean ownsClient,
+                           BiConsumer<String, Long> bytesObserver) {
         this.peerBaseUrl = Objects.requireNonNull(peerBaseUrl, "peerBaseUrl");
         this.token = Objects.requireNonNull(token, "token");
         this.client = Objects.requireNonNull(client, "client");
         this.ownsClient = ownsClient;
+        this.bytesObserver = bytesObserver != null ? bytesObserver : NO_OP_OBSERVER;
     }
 
     private static HttpClient defaultClient() {
@@ -192,7 +209,8 @@ public final class HttpBlobPuller implements BlobPuller {
 
         // Stream the body into the partial channel and into the hasher in lockstep.
         Xxh3Hasher hasher = new Xxh3Hasher();
-        long written = streamBodyToChannel(response.body(), partialChannel, offset, hasher);
+        long written = streamBodyToChannel(response.body(), partialChannel, offset, hasher,
+                                           fileId, bytesObserver);
         byte[] computed = hasher.digest();
 
         if (length > 0L && written != length) {
@@ -273,7 +291,9 @@ public final class HttpBlobPuller implements BlobPuller {
      * into {@code hasher}. Returns the total number of bytes transferred.
      */
     private static long streamBodyToChannel(InputStream body, FileChannel partialChannel,
-                                            long baseOffset, Xxh3Hasher hasher)
+                                            long baseOffset, Xxh3Hasher hasher,
+                                            String fileId,
+                                            BiConsumer<String, Long> bytesObserver)
         throws IOException {
         long written = 0L;
         byte[] buf = new byte[IO_BUFFER_BYTES];
@@ -284,6 +304,14 @@ public final class HttpBlobPuller implements BlobPuller {
                     continue; // shouldn't happen with InputStream contract, but be defensive
                 }
                 hasher.update(buf, 0, n);
+                // Fire BEFORE positional write so the meter sees wire arrival even if the disk
+                // momentarily stalls; the observer's job is throughput-on-the-wire, not
+                // throughput-of-fsynced-bytes.
+                try {
+                    bytesObserver.accept(fileId, (long) n);
+                } catch (RuntimeException ignored) {
+                    // Observer must not break the puller; swallow.
+                }
 
                 // Positional, looped write — FileChannel is allowed to perform a short write
                 // even on local filesystems, so we keep going until the slice is fully drained.
