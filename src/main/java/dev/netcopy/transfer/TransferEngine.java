@@ -176,6 +176,15 @@ public final class TransferEngine implements AutoCloseable {
                 puller.run();
             } catch (RuntimeException ex) {
                 log.warn("puller for job {} threw: {}", job.id(), ex.toString(), ex);
+                // Last-resort fallback: ensure the persisted job does not get stuck in RUNNING
+                // when puller.run() leaks an unchecked exception past its own internal guards.
+                // Without this, status() callers would poll forever expecting a terminal state.
+                jobStore.load(job.id()).ifPresent(current -> {
+                    if (current.state() == JobState.JobLifecycle.RUNNING
+                        || current.state() == JobState.JobLifecycle.PLANNED) {
+                        persistLifecycle(current, JobState.JobLifecycle.FAILED);
+                    }
+                });
             } finally {
                 // Deregister so resume() can submit a fresh handle later.
                 handles.remove(job.id());

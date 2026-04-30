@@ -196,7 +196,24 @@ final class Puller {
             return;
         }
 
-        Outcome outcome = processManifest(job, manifest, puller, targetBase);
+        Outcome outcome;
+        try {
+            outcome = processManifest(job, manifest, puller, targetBase);
+        } catch (RuntimeException ex) {
+            // Defense-in-depth: processManifest is supposed to swallow per-file exceptions and
+            // promote them to Outcome.FAILED, but if it ever leaks an unchecked exception (e.g.
+            // RejectedExecutionException from a constrained CI executor, OutOfMemoryError-induced
+            // wrappers, etc.) we must NOT leave the job stuck in RUNNING. Falling through to the
+            // FAILED branch persists the terminal lifecycle and notifies subscribers.
+            log.error("job {} processManifest leaked an unchecked exception: {}",
+                job.id(), ex.toString(), ex);
+            try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
+            persistTerminal(job, JobState.JobLifecycle.FAILED);
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "internal_error", ex.toString()));
+            return;
+        }
 
         try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
 
