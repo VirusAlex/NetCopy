@@ -139,8 +139,11 @@ function dualBrowser() {
             this.modal.targetRoots = dst.roots.filter(r => r.kind === 'receive');
             this.modal.targetRootIdx = 0;
 
-            const today = new Date().toISOString().slice(0, 10);
-            this.modal.targetSubdir = `from-${Alpine.store('app').hostname || 'host'}/${today}`;
+            // Default target = wherever the user has actually navigated to in
+            // the destination panel. If they're at the root, leave the field
+            // blank so files land directly in the receive root. They can edit
+            // either way before submitting.
+            this.modal.targetSubdir = dst.path || '';
             this.modal.overwriteConfirm = false;
             this.modal.error = null;
             this.modal.submitting = false;
