@@ -512,6 +512,10 @@ document.addEventListener('alpine:init', () => {
                         t.filesDone = status.filesDone;
                     }
                     if (status.totalFiles != null) t.totalFiles = status.totalFiles;
+                    // Per-chunk timings — null for terminal/lost jobs, populated for live
+                    // ones. Seeds the Performance modal's "This transfer (chunks)" tile
+                    // so it renders without waiting for the 2-second poll.
+                    t.metrics = status.metrics || null;
                 }
             } catch (_) { /* swallow — WS keeps the dialog mostly fresh anyway */ }
         },
@@ -533,11 +537,18 @@ document.addEventListener('alpine:init', () => {
             this._stopMetricsPoll();
         },
 
-        // ---- host metrics polling (only while the detail dialog is open) -----
-        // Pulls /api/metrics from local + peer every 2 s and stashes the snapshots
-        // into localMetrics / peerMetrics. The dialog renders both side-by-side so
-        // the user can spot asymmetry (e.g. source CPU pegged but receiver idle ⇒
-        // source-bound; opposite ⇒ receiver-bound; both idle ⇒ network-bound).
+        // ---- host + per-job metrics polling (only while the perf modal is open) -----
+        // Pulls THREE things every 2 s while the Performance modal is up:
+        //   /api/metrics on local      → localMetrics  (host-wide CPU/RAM/disk)
+        //   /api/metrics on peer       → peerMetrics
+        //   /api/transfers/{id} on the OWNING host → t.metrics  (per-chunk timings:
+        //                              sourceLatency / wireTime / persistTime / etc)
+        //
+        // The third probe is what populates the "This transfer (chunks)" tile —
+        // backend has filled TransferStatus.metrics on every status snapshot for a
+        // running job, but the WS event stream doesn't carry it (would be too chatty),
+        // so the modal needs an explicit pull. Routed to t.host because the puller
+        // (and therefore the metrics) lives on whichever side owns the job.
         _startMetricsPoll() {
             this._stopMetricsPoll();
             const tick = async () => {
@@ -552,6 +563,20 @@ document.addEventListener('alpine:init', () => {
                 if (this.peerToken && this.peerOk) {
                     probes.push(this.apiPeer('/api/metrics')
                         .then(m => { this.peerMetrics = m; })
+                        .catch(() => {}));
+                }
+                // Per-transfer chunk metrics from the owning host. Only running jobs
+                // produce them (terminal jobs return null and the tile shows the
+                // "only available while the transfer is running" fallback).
+                const t = this.selectedTransfer();
+                if (t) {
+                    const path = `/api/transfers/${encodeURIComponent(t.id)}`;
+                    const fetcher = (t.host === 'peer') ? this.apiPeer : this.apiLocal;
+                    probes.push(fetcher.call(this, path)
+                        .then(status => {
+                            if (status && status.metrics) t.metrics = status.metrics;
+                            else t.metrics = null;
+                        })
                         .catch(() => {}));
                 }
                 await Promise.all(probes);
@@ -591,6 +616,9 @@ document.addEventListener('alpine:init', () => {
                 if (s.currentThroughputBps != null) t.currentThroughputBps = s.currentThroughputBps;
                 if (s.totalDurationMs != null) t.totalDurationMs = s.totalDurationMs;
                 if (s.peerUrl) t.peerUrl = s.peerUrl;
+                // Per-chunk metrics if the snapshot carried them — bootstrap ingest
+                // path; the perf modal's tick refreshes them every 2 s afterwards.
+                if (s.metrics !== undefined) t.metrics = s.metrics;
                 // Keep the per-file table in sync if the dialog already loaded it.
                 if (Array.isArray(s.files) && t.files) {
                     t.files = s.files.map(f => ({
