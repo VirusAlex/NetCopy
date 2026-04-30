@@ -247,7 +247,14 @@ class ChunkWorkerTest {
     }
 
     @Test
-    void throughputMeterRecordsChunkLength(@TempDir Path tmp) throws Exception {
+    void chunkWorkerNoLongerDrivesThroughputMeter(@TempDir Path tmp) throws Exception {
+        // Throughput is now metered by the BlobPuller's bytes-observer (see Puller.createBlobPuller),
+        // wired up at construction. ChunkWorker on success only marks the chunk done in the
+        // sidecar and emits ChunkCompleted; it does NOT call meter.onBytes any more. This test
+        // pins that contract so a regression that re-adds meter.onBytes here will fail loudly:
+        // double-counting on retry would inflate avgBps, and the spike-then-zero pattern that
+        // motivated the original fix (currentBps = 0 most of the time, 32-64 MB/s every ~40 s)
+        // would silently come back.
         SidecarStore store = new FileSidecarStore();
         Sidecar sidecar = newSidecar(tmp);
         InMemoryProgressBus bus = new InMemoryProgressBus();
@@ -262,17 +269,13 @@ class ChunkWorkerTest {
 
         ChunkWorker worker = new ChunkWorker(puller, store, bus, meter, TRANSFER_ID, MANIFEST_ID);
 
-        // currentBps over the trailing 1s window: a single onBytes(CHUNK_LEN) call yields a
-        // window sum of CHUNK_LEN bytes, which the meter reports as CHUNK_LEN bps. Anything
-        // less means onBytes was not called at all (or was called with the wrong value).
         worker.execute(sidecar, FILE_ID, 0);
-        assertEquals(CHUNK_LEN, meter.currentBps(),
-            "meter should record exactly chunk-length bytes after one execute()");
+        assertEquals(0L, meter.currentBps(),
+            "ChunkWorker must not feed the meter — that's the puller's bytes-observer's job");
 
-        // Second chunk has length FILE_SIZE - CHUNK_LEN. After both, the running window
-        // should contain both, so the rate equals their sum.
         worker.execute(sidecar, FILE_ID, 1);
-        assertEquals(FILE_SIZE, meter.currentBps());
+        assertEquals(0L, meter.currentBps(),
+            "still zero after a second chunk — the meter remains untouched by ChunkWorker");
 
         assertTrue(sidecar.bitmap().get(0));
         assertTrue(sidecar.bitmap().get(1));
