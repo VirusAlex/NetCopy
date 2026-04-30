@@ -121,13 +121,19 @@ public sealed interface ProgressEvent
      * puller's per-file machine. UI uses it to distinguish "still pulling bytes" from
      * "post-pull integrity check" — the latter can sit at 100 % bytes for tens of seconds
      * on multi-GiB files because SHA-256 streams the whole partial.
+     *
+     * <p>{@code verifyBytesDone} reports the number of bytes already streamed through the
+     * full-file SHA-256 pass while {@code state == "verifying"}. {@code 0} otherwise. UI
+     * renders a "verifying X% (a / b)" sub-progress so the user sees something moving while
+     * the partial is hashed (~80–160 s on multi-GiB files at HDD read speed).
      */
     record FileSnapshot(
         String fileId,
         String relPath,
         long bytesDone,
         long size,
-        String state
+        String state,
+        long verifyBytesDone
     ) {}
 
     /**

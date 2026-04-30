@@ -54,8 +54,8 @@ class ProgressEventJsonTest {
             1, 3,
             102_400_000L, 95_000_000L,
             List.of(
-                new ProgressEvent.FileSnapshot("f7", "movies/big.mkv", 1234L, 5_368_709_120L, "downloading"),
-                new ProgressEvent.FileSnapshot("f8", "docs/x.txt", 50L, 100L, "verifying")
+                new ProgressEvent.FileSnapshot("f7", "movies/big.mkv", 1234L, 5_368_709_120L, "downloading", 0L),
+                new ProgressEvent.FileSnapshot("f8", "docs/x.txt", 50L, 100L, "verifying", 0L)
             ));
 
         JsonNode n = M.readTree(ProgressEventJson.toJson(ev));

@@ -548,20 +548,61 @@
                         </div>
                     </div>
 
+                </div>
+
+                <footer class="modal-footer">
                     <!--
-                        Performance / observability section. Three columns:
-                          1. Per-job ChunkMetrics from the receiver (TransferStatus.metrics).
-                          2. Local host metrics (CPU/RAM/disk/GC/topThreads + serve)
-                          3. Peer host metrics (mirror of #2 — empty if no peer connected)
-                        The wire-rate cell is the diagnostic punchline: it computes
-                        chunkBytes / wireTime.p50 → the actual measured wire bandwidth. If
-                        that's well below the link speed AND source CPU/disk are idle AND
-                        receiver fsync is fast → the network IS the bottleneck.
+                        Performance opens a separate modal so the per-chunk / host metrics
+                        don't crowd this dialog (which already carries the per-file table).
+                        That modal owns its own polling lifecycle — closing the detail dialog
+                        also closes the perf modal via $store.app.closeDetail().
                     -->
-                    <div class="detail-perf-head">
-                        <h4>Performance</h4>
-                        <span class="hint">live · refresh every 2 s</span>
-                    </div>
+                    <button class="btn small ghost" @click="$store.app.openPerformance()">Performance</button>
+                    <span class="footer-spacer" style="flex: 1"></span>
+                    <button class="btn small"
+                            x-show="$store.app.selectedTransfer().state === 'running'"
+                            @click="pause($store.app.selectedTransfer())">Pause</button>
+                    <button class="btn small"
+                            x-show="['paused','cancelled','failed'].includes($store.app.selectedTransfer().state)"
+                            @click="resume($store.app.selectedTransfer())">Resume</button>
+                    <button class="btn small danger"
+                            x-show="!['completed','cancelled','failed'].includes($store.app.selectedTransfer().state)"
+                            @click="cancel($store.app.selectedTransfer())">Cancel</button>
+                    <button class="btn small ghost"
+                            x-show="['completed','cancelled','failed'].includes($store.app.selectedTransfer().state)"
+                            @click="$store.app.dismiss($store.app.selectedTransfer().id)">Dismiss</button>
+                    <button class="btn small ghost" @click="$store.app.closeDetail()">Close</button>
+                </footer>
+            </div>
+        </template>
+    </div>
+</div>
+
+<!--
+    Performance / observability modal. Opened by the "Performance" button in the detail
+    dialog footer; lives at top level so it can stack ON TOP of the detail dialog. Three
+    columns: per-job chunk metrics (from TransferStatus.metrics), local host metrics, peer
+    host metrics. Polling /api/metrics every 2 s starts on open and stops on close.
+-->
+<div class="modal-backdrop"
+     x-show="$store.app.showPerformance"
+     x-cloak
+     @click.self="$store.app.closePerformance()"
+     x-data="transferDrawer()">
+    <div class="modal modal-perf" x-show="$store.app.selectedTransfer()">
+        <template x-if="$store.app.selectedTransfer()">
+            <div>
+                <header class="modal-header">
+                    <h3>
+                        Performance
+                        <span class="hint" style="font-weight: normal">— transfer</span>
+                        <span class="transfer-id" x-text="shortId($store.app.selectedTransfer().id)"></span>
+                        <span class="hint" style="font-weight: normal; margin-left: 6px">live · refresh every 2 s</span>
+                    </h3>
+                    <button class="btn ghost" @click="$store.app.closePerformance()">&times;</button>
+                </header>
+
+                <div class="modal-body">
                     <div class="detail-perf-grid">
 
                         <!-- Per-job (chunk-level) -->
@@ -660,7 +701,7 @@
                                     </div>
                                     <div class="perf-row">
                                         <span class="hint">Disk free</span>
-                                        <span>
+                                        <div class="pill-list">
                                             <template x-for="d in m.host.disk" :key="d.path">
                                                 <span class="disk-pill" :title="d.path">
                                                     <span x-text="d.path"></span>:
@@ -668,18 +709,18 @@
                                                     <span x-show="d.total"> / <span x-text="formatBytes(d.total)"></span></span>
                                                 </span>
                                             </template>
-                                        </span>
+                                        </div>
                                     </div>
                                     <div class="perf-row" x-show="Array.isArray(m.host.topThreads) && m.host.topThreads.length">
                                         <span class="hint">Top CPU threads</span>
-                                        <span>
+                                        <div class="pill-list">
                                             <template x-for="t in (m.host.topThreads || []).slice(0, 5)" :key="t.name">
                                                 <span class="thread-pill">
                                                     <span x-text="t.name"></span>
                                                     (<span x-text="formatMs(t.cpuMs)"></span>)
                                                 </span>
                                             </template>
-                                        </span>
+                                        </div>
                                     </div>
                                 </div>
                             </template>
@@ -738,7 +779,7 @@
                                     </div>
                                     <div class="perf-row">
                                         <span class="hint">Disk free</span>
-                                        <span>
+                                        <div class="pill-list">
                                             <template x-for="d in m.host.disk" :key="d.path">
                                                 <span class="disk-pill" :title="d.path">
                                                     <span x-text="d.path"></span>:
@@ -746,18 +787,18 @@
                                                     <span x-show="d.total"> / <span x-text="formatBytes(d.total)"></span></span>
                                                 </span>
                                             </template>
-                                        </span>
+                                        </div>
                                     </div>
                                     <div class="perf-row" x-show="Array.isArray(m.host.topThreads) && m.host.topThreads.length">
                                         <span class="hint">Top CPU threads</span>
-                                        <span>
+                                        <div class="pill-list">
                                             <template x-for="t in (m.host.topThreads || []).slice(0, 5)" :key="t.name">
                                                 <span class="thread-pill">
                                                     <span x-text="t.name"></span>
                                                     (<span x-text="formatMs(t.cpuMs)"></span>)
                                                 </span>
                                             </template>
-                                        </span>
+                                        </div>
                                     </div>
                                 </div>
                             </template>
@@ -768,19 +809,7 @@
                 </div>
 
                 <footer class="modal-footer">
-                    <button class="btn small"
-                            x-show="$store.app.selectedTransfer().state === 'running'"
-                            @click="pause($store.app.selectedTransfer())">Pause</button>
-                    <button class="btn small"
-                            x-show="['paused','cancelled','failed'].includes($store.app.selectedTransfer().state)"
-                            @click="resume($store.app.selectedTransfer())">Resume</button>
-                    <button class="btn small danger"
-                            x-show="!['completed','cancelled','failed'].includes($store.app.selectedTransfer().state)"
-                            @click="cancel($store.app.selectedTransfer())">Cancel</button>
-                    <button class="btn small ghost"
-                            x-show="['completed','cancelled','failed'].includes($store.app.selectedTransfer().state)"
-                            @click="$store.app.dismiss($store.app.selectedTransfer().id)">Dismiss</button>
-                    <button class="btn small ghost" @click="$store.app.closeDetail()">Close</button>
+                    <button class="btn small ghost" @click="$store.app.closePerformance()">Close</button>
                 </footer>
             </div>
         </template>
