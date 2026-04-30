@@ -1,0 +1,490 @@
+package dev.netcopy.transfer;
+
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.netcopy.config.PathResolver;
+import dev.netcopy.fs.ConflictPolicy;
+import dev.netcopy.hash.HashCache;
+import dev.netcopy.progress.ProgressBus;
+import dev.netcopy.state.FileSidecarStore;
+import dev.netcopy.state.JobState;
+import dev.netcopy.state.JobStore;
+import dev.netcopy.state.SidecarStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Main orchestration entry point for in-bound transfers (we are the puller side).
+ *
+ * <p>Lifecycle of one transfer:
+ * <ol>
+ *   <li>{@link #start(NewTransferRequest)} persists a {@link JobState} (state {@link
+ *       JobState.JobLifecycle#PLANNED}), instantiates a {@link Puller}, and submits it onto an
+ *       internal virtual-thread executor.</li>
+ *   <li>The puller transitions the job to {@link JobState.JobLifecycle#RUNNING} as soon as it
+ *       starts pulling, drives every file/chunk in parallel via {@link Puller}, and on success
+ *       transitions to {@link JobState.JobLifecycle#COMPLETED}. On failure the job is moved to
+ *       {@link JobState.JobLifecycle#FAILED}.</li>
+ *   <li>{@link #pause(String)} signals the puller to stop forking new work and persists state
+ *       {@link JobState.JobLifecycle#PAUSED}; partial progress (sidecars) is kept on disk.</li>
+ *   <li>{@link #resume(String)} re-creates a Puller for a previously paused/failed/planned job
+ *       and starts it again. Already-finished chunks (recorded in the per-file bitmap) are
+ *       skipped.</li>
+ *   <li>{@link #cancel(String)} signals the puller to stop and persists state {@link
+ *       JobState.JobLifecycle#CANCELLED}. Crucially this <strong>does not</strong> delete sidecar
+ *       directories or partial files — the user can later resume the same job, or another job
+ *       targeting the same path will reuse the partial.</li>
+ * </ol>
+ *
+ * <p>This class is thread-safe: per-job mutations go through a {@link ConcurrentHashMap} and
+ * follow a strict read-modify-write discipline against the persisted {@link JobStore}.
+ */
+public final class TransferEngine implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(TransferEngine.class);
+
+    private final JobStore jobStore;
+    private final SidecarStore sidecarStore;
+    private final ProgressBus bus;
+    private final PathResolver resolver;
+    private final HashCache hashCache;
+
+    /** Virtual-thread executor running per-job {@link Puller#run}. */
+    private final ExecutorService jobExecutor;
+
+    /** Active jobs tracked by id. Removed on terminal transitions (completed/failed/cancelled). */
+    private final ConcurrentHashMap<String, JobHandle> handles = new ConcurrentHashMap<>();
+
+    /** Reused JSON parser for deserialising persisted manifest strings. */
+    private final ObjectMapper mapper;
+
+    private volatile boolean closed;
+
+    public TransferEngine(JobStore jobStore,
+                          SidecarStore sidecarStore,
+                          ProgressBus bus,
+                          PathResolver resolver,
+                          HashCache hashCache) {
+        this.jobStore = Objects.requireNonNull(jobStore, "jobStore");
+        this.sidecarStore = Objects.requireNonNull(sidecarStore, "sidecarStore");
+        this.bus = Objects.requireNonNull(bus, "bus");
+        this.resolver = Objects.requireNonNull(resolver, "resolver");
+        this.hashCache = Objects.requireNonNull(hashCache, "hashCache");
+        this.jobExecutor = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("netcopy-puller-", 0L).factory());
+        this.mapper = new ObjectMapper()
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            // Manifest's EntryType uses lowercase JSON tokens ("file" / "dir" / "symlink") via
+            // @JsonValue. Jackson's default enum deserializer only matches the name, so we make
+            // it case-insensitive to round-trip the serialized payload.
+            .configure(com.fasterxml.jackson.databind.MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS, true);
+    }
+
+    /** Test/back-door constructor that lets callers supply an externally-owned executor. */
+    TransferEngine(JobStore jobStore,
+                   SidecarStore sidecarStore,
+                   ProgressBus bus,
+                   PathResolver resolver,
+                   HashCache hashCache,
+                   ExecutorService jobExecutor) {
+        this.jobStore = Objects.requireNonNull(jobStore, "jobStore");
+        this.sidecarStore = Objects.requireNonNull(sidecarStore, "sidecarStore");
+        this.bus = Objects.requireNonNull(bus, "bus");
+        this.resolver = Objects.requireNonNull(resolver, "resolver");
+        this.hashCache = Objects.requireNonNull(hashCache, "hashCache");
+        this.jobExecutor = Objects.requireNonNull(jobExecutor, "jobExecutor");
+        this.mapper = new ObjectMapper()
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            // Manifest's EntryType uses lowercase JSON tokens ("file" / "dir" / "symlink") via
+            // @JsonValue. Jackson's default enum deserializer only matches the name, so we make
+            // it case-insensitive to round-trip the serialized payload.
+            .configure(com.fasterxml.jackson.databind.MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS, true);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Public API
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Starts a new transfer. Persists a fresh {@link JobState} (id auto-generated) and forks a
+     * virtual thread that runs the {@link Puller}.
+     *
+     * @return the new job's id
+     */
+    public String start(NewTransferRequest req) {
+        Objects.requireNonNull(req, "req");
+        if (closed) {
+            throw new IllegalStateException("TransferEngine is closed");
+        }
+
+        long now = System.currentTimeMillis();
+        String id = UUID.randomUUID().toString();
+        JobState job = new JobState(
+            id,
+            JobState.Direction.INBOUND,
+            req.peerUrl(),
+            req.peerTcpPort(),
+            req.protocol(),
+            req.manifestJson(),
+            req.targetRootIdx(),
+            req.targetSubdir(),
+            req.conflictPolicy(),
+            req.fileParallelism(),
+            req.chunksPerFile(),
+            JobState.JobLifecycle.PLANNED,
+            now,
+            now,
+            null,
+            null,
+            null
+        );
+        jobStore.create(job);
+        launch(job, req.peerToken());
+        return id;
+    }
+
+    /**
+     * Submits a previously-saved job for execution. Used both by {@link #start} (right after
+     * persistence) and by {@link #resume} (to re-launch a paused/cancelled job).
+     */
+    private void launch(JobState job, String peerToken) {
+        Puller puller = new Puller(
+            job,
+            peerToken,
+            mapper,
+            jobStore,
+            sidecarStore,
+            bus,
+            resolver,
+            hashCache);
+        Future<?> future = jobExecutor.submit(() -> {
+            try {
+                puller.run();
+            } catch (RuntimeException ex) {
+                log.warn("puller for job {} threw: {}", job.id(), ex.toString(), ex);
+            } finally {
+                // Deregister so resume() can submit a fresh handle later.
+                handles.remove(job.id());
+            }
+        });
+        handles.put(job.id(), new JobHandle(puller, future, peerToken));
+    }
+
+    /** Pauses a running transfer. No-op if the job is already paused/terminal. */
+    public void pause(String jobId) {
+        Objects.requireNonNull(jobId, "jobId");
+        JobHandle h = handles.get(jobId);
+        if (h == null) {
+            // Not currently running; if the persisted state is RUNNING (e.g. from a previous boot)
+            // this gives users a way to clean up.
+            jobStore.load(jobId).ifPresent(job -> {
+                if (job.state() == JobState.JobLifecycle.RUNNING
+                    || job.state() == JobState.JobLifecycle.PLANNED) {
+                    persistLifecycle(job, JobState.JobLifecycle.PAUSED);
+                }
+            });
+            return;
+        }
+        h.puller.requestPause();
+    }
+
+    /** Resumes a paused/cancelled/failed/planned job. No-op if already running. */
+    public void resume(String jobId) {
+        Objects.requireNonNull(jobId, "jobId");
+        if (closed) {
+            throw new IllegalStateException("TransferEngine is closed");
+        }
+        Optional<JobState> existing = jobStore.load(jobId);
+        if (existing.isEmpty()) {
+            return;
+        }
+        JobHandle h = handles.get(jobId);
+        if (h != null && !h.future.isDone()) {
+            // Already running.
+            return;
+        }
+        JobState job = existing.get();
+        if (job.state() == JobState.JobLifecycle.COMPLETED) {
+            return;
+        }
+        // Token is not persisted in JobState (security). Resume from a previous peer-token requires
+        // the caller to have re-supplied it via the REST endpoint; we look it up from a previous
+        // handle if available. Otherwise fall back to empty (the puller will likely fail-fast on
+        // unauthorized — that's the expected signal for "user must re-enter the token").
+        String token = (h != null) ? h.peerToken : "";
+        // Reset to RUNNING; the puller flips it again on its first iteration but the explicit flip
+        // here is what the UI sees immediately after pressing the button.
+        JobState restarted = withState(job, JobState.JobLifecycle.RUNNING);
+        jobStore.save(restarted);
+        launch(restarted, token);
+    }
+
+    /**
+     * Cancels a running transfer. Sidecars and partial files are <strong>not</strong> deleted —
+     * cancellation is a soft stop; the user can later resume the same job and pick up where this
+     * one left off.
+     */
+    public void cancel(String jobId) {
+        Objects.requireNonNull(jobId, "jobId");
+        JobHandle h = handles.get(jobId);
+        if (h == null) {
+            jobStore.load(jobId).ifPresent(job -> {
+                if (job.state() != JobState.JobLifecycle.COMPLETED) {
+                    persistLifecycle(job, JobState.JobLifecycle.CANCELLED);
+                }
+            });
+            return;
+        }
+        h.puller.requestCancel();
+    }
+
+    /** Returns a status snapshot for {@code jobId} or {@link Optional#empty()} if unknown. */
+    public Optional<TransferStatus> status(String jobId) {
+        Objects.requireNonNull(jobId, "jobId");
+        return jobStore.load(jobId).map(this::buildStatus);
+    }
+
+    /** Lists every persisted job, newest first. */
+    public List<TransferStatus> listAll() {
+        List<JobState> jobs = jobStore.listAll();
+        List<TransferStatus> out = new ArrayList<>(jobs.size());
+        for (JobState j : jobs) {
+            out.add(buildStatus(j));
+        }
+        out.sort((a, b) -> Long.compare(b.createdAt(), a.createdAt()));
+        return out;
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        // Signal every active puller to stop, then wait briefly for clean shutdown so sidecars
+        // have a chance to fsync.
+        for (JobHandle h : handles.values()) {
+            try {
+                h.puller.requestCancel();
+            } catch (RuntimeException ignored) {
+                // Best-effort.
+            }
+        }
+        jobExecutor.shutdown();
+        try {
+            if (!jobExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                jobExecutor.shutdownNow();
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            jobExecutor.shutdownNow();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Status snapshotting
+    // ---------------------------------------------------------------------------------------------
+
+    private TransferStatus buildStatus(JobState job) {
+        // Snapshot of currently-active puller (if any) — gives us live throughput numbers.
+        JobHandle h = handles.get(job.id());
+
+        long currentBps = 0L;
+        long avgBps = job.avgThroughputBps() != null ? job.avgThroughputBps() : 0L;
+        long bytesDoneTotal = 0L;
+        int filesDoneTotal = 0;
+        Map<String, Puller.FileProgress> liveFiles = (h != null)
+            ? h.puller.snapshotFileProgress()
+            : Map.of();
+
+        Manifest manifest;
+        try {
+            manifest = mapper.readValue(job.manifestJson(), Manifest.class);
+        } catch (IOException e) {
+            // Fall back to a stub status so the UI still renders the lifecycle.
+            return new TransferStatus(
+                job.id(), job.state(), job.protocol(),
+                job.peerUrl(), 0L, 0L, 0, 0,
+                currentBps, avgBps,
+                job.createdAt(), job.totalDurationMs(),
+                List.of()
+            );
+        }
+
+        if (h != null) {
+            currentBps = h.puller.currentThroughputBps();
+            avgBps = h.puller.avgThroughputBps();
+        }
+
+        List<FileStatus> files = new ArrayList<>(manifest.entries().size());
+        for (Manifest.Entry e : manifest.entries()) {
+            if (e.type() != Manifest.EntryType.FILE) continue;
+            Puller.FileProgress fp = liveFiles.get(e.id());
+            String state = (fp != null) ? fp.state() : initialFileState(job);
+            String hash = (fp != null) ? fp.hashHex() : null;
+            // For terminal-COMPLETED jobs whose handle has been removed, fp is null but the file
+            // is on disk; report bytesDone == size so the UI shows 100% progress.
+            long bytesDone;
+            if (fp != null) {
+                bytesDone = fp.bytesDone();
+            } else if ("done".equals(state) || "skipped".equals(state)) {
+                bytesDone = e.size();
+            } else {
+                bytesDone = 0L;
+            }
+            files.add(new FileStatus(e.id(), e.relPath(), e.size(), bytesDone, state, hash));
+
+            bytesDoneTotal += bytesDone;
+            if ("done".equals(state) || "skipped".equals(state)) {
+                filesDoneTotal += 1;
+            }
+        }
+
+        return new TransferStatus(
+            job.id(), job.state(), job.protocol(),
+            job.peerUrl(), manifest.totalBytes(), bytesDoneTotal,
+            manifest.totalFiles(), filesDoneTotal,
+            currentBps, avgBps,
+            job.createdAt(), job.totalDurationMs(),
+            List.copyOf(files)
+        );
+    }
+
+    private static String initialFileState(JobState job) {
+        return switch (job.state()) {
+            case COMPLETED -> "done";
+            case CANCELLED, FAILED, PAUSED, PLANNED, RUNNING -> "pending";
+        };
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Job state helpers
+    // ---------------------------------------------------------------------------------------------
+
+    private void persistLifecycle(JobState job, JobState.JobLifecycle target) {
+        try {
+            jobStore.save(withState(job, target));
+        } catch (UncheckedIOException ex) {
+            log.warn("failed to persist lifecycle {} for job {}: {}",
+                target, job.id(), ex.toString());
+        }
+    }
+
+    private static JobState withState(JobState job, JobState.JobLifecycle state) {
+        long now = System.currentTimeMillis();
+        Long completedAt = (state == JobState.JobLifecycle.COMPLETED) ? now : job.completedAt();
+        return new JobState(
+            job.id(), job.direction(), job.peerUrl(), job.peerTcpPort(), job.protocol(),
+            job.manifestJson(), job.targetRootIdx(), job.targetSubdir(),
+            job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
+            state,
+            job.createdAt(), now, completedAt,
+            job.totalDurationMs(), job.avgThroughputBps()
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Records: input + status
+    // ---------------------------------------------------------------------------------------------
+
+    /** Input passed by {@link dev.netcopy.server.TransferRoutes} into {@link #start(NewTransferRequest)}. */
+    public record NewTransferRequest(
+        String peerUrl,
+        int peerTcpPort,
+        String peerToken,
+        JobState.BlobProtocol protocol,
+        String manifestJson,
+        int targetRootIdx,
+        String targetSubdir,
+        ConflictPolicy conflictPolicy,
+        int fileParallelism,
+        int chunksPerFile
+    ) {
+        public NewTransferRequest {
+            Objects.requireNonNull(peerUrl, "peerUrl");
+            Objects.requireNonNull(peerToken, "peerToken");
+            Objects.requireNonNull(protocol, "protocol");
+            Objects.requireNonNull(manifestJson, "manifestJson");
+            Objects.requireNonNull(conflictPolicy, "conflictPolicy");
+            if (targetRootIdx < 0) {
+                throw new IllegalArgumentException("targetRootIdx must be >= 0");
+            }
+            if (fileParallelism < 1) {
+                throw new IllegalArgumentException("fileParallelism must be >= 1");
+            }
+            if (chunksPerFile < 1) {
+                throw new IllegalArgumentException("chunksPerFile must be >= 1");
+            }
+        }
+    }
+
+    /** Status snapshot returned by {@link #status} and {@link #listAll}. */
+    public record TransferStatus(
+        String id,
+        JobState.JobLifecycle state,
+        JobState.BlobProtocol protocol,
+        String peerUrl,
+        long totalBytes,
+        long bytesDone,
+        int totalFiles,
+        int filesDone,
+        long currentThroughputBps,
+        long avgThroughputBps,
+        long createdAt,
+        Long totalDurationMs,
+        List<FileStatus> files
+    ) {}
+
+    /**
+     * Per-file row in {@link TransferStatus#files()}.
+     *
+     * @param state    one of {@code pending}/{@code downloading}/{@code verifying}/{@code done}
+     *                 /{@code failed}/{@code skipped}.
+     * @param hashHex  lower-case hex of the file's xxh3-128 once finalized; {@code null} otherwise.
+     */
+    public record FileStatus(
+        String id,
+        String relPath,
+        long size,
+        long bytesDone,
+        String state,
+        String hashHex
+    ) {}
+
+    /**
+     * Internal handle: a running puller plus the {@link Future} representing its execution and
+     * the peer token (kept in memory only — never persisted).
+     */
+    private record JobHandle(Puller puller, Future<?> future, String peerToken) {
+        JobHandle {
+            Objects.requireNonNull(puller, "puller");
+            Objects.requireNonNull(future, "future");
+            Objects.requireNonNull(peerToken, "peerToken");
+        }
+    }
+
+    /**
+     * Convenience factory used by {@link dev.netcopy.App} to wire the production
+     * {@link FileSidecarStore} when no custom store is required.
+     */
+    public static TransferEngine withDefaultSidecarStore(JobStore jobStore,
+                                                         ProgressBus bus,
+                                                         PathResolver resolver,
+                                                         HashCache hashCache) {
+        return new TransferEngine(jobStore, new FileSidecarStore(), bus, resolver, hashCache);
+    }
+}

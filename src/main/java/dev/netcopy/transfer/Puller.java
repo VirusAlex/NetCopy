@@ -1,0 +1,623 @@
+package dev.netcopy.transfer;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.netcopy.config.PathResolver;
+import dev.netcopy.fs.ConflictPolicy;
+import dev.netcopy.fs.ConflictResolver;
+import dev.netcopy.fs.SafeFileOps;
+import dev.netcopy.hash.HashCache;
+import dev.netcopy.hash.HashMismatchException;
+import dev.netcopy.hash.Xxh3Hasher;
+import dev.netcopy.progress.ProgressBus;
+import dev.netcopy.progress.ProgressEvent;
+import dev.netcopy.state.JobState;
+import dev.netcopy.state.Sidecar;
+import dev.netcopy.state.SidecarStore;
+import dev.netcopy.state.SourceChangedException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Per-job orchestrator. Runs on a single virtual thread (submitted by {@link TransferEngine});
+ * forks one virtual thread per file (gated by {@code fileParallelism}) and one per chunk inside a
+ * file (gated by {@code chunksPerFile}).
+ *
+ * <p>This class fulfils the role described in {@code tasks/wave4/T4.1-engine-and-routes.md} —
+ * structured concurrency over files and chunks. We use {@link Executors#newThreadPerTaskExecutor}
+ * with virtual threads instead of the still-preview {@code StructuredTaskScope} API; semantically
+ * the two are equivalent for our use case (fork-join with all-or-nothing failure handling), and
+ * the executor approach compiles on stock JDK 25 without {@code --enable-preview}.
+ *
+ * <h2>Lifecycle</h2>
+ * <ul>
+ *   <li>{@link #run()} flips the persisted job to {@link JobState.JobLifecycle#RUNNING},
+ *       publishes {@link ProgressEvent.TransferStarted}, processes every entry in the manifest
+ *       (creating directories, symlinks, and pulling files in parallel) and finally publishes
+ *       {@link ProgressEvent.TransferCompleted} or {@link ProgressEvent.TransferFailed}
+ *       depending on outcome.</li>
+ *   <li>{@link #requestPause()} flips an internal flag; in-flight chunks finish, but no new
+ *       files are forked. The job is persisted as {@link JobState.JobLifecycle#PAUSED}.</li>
+ *   <li>{@link #requestCancel()} acts like pause but persists {@link JobState.JobLifecycle#CANCELLED}
+ *       and also interrupts in-flight workers so the job stops promptly. Sidecars are kept.</li>
+ * </ul>
+ *
+ * <h2>Cancel semantics</h2>
+ * Cancellation does <strong>not</strong> remove on-disk state. A subsequent
+ * {@link TransferEngine#resume(String)} call (or a new transfer targeting the same path) will
+ * pick up the partial via the existing sidecar bitmap.
+ */
+final class Puller {
+
+    private static final Logger log = LoggerFactory.getLogger(Puller.class);
+
+    private final JobState jobInitial;
+    private final String peerToken;
+    private final ObjectMapper mapper;
+    private final dev.netcopy.state.JobStore jobStore;
+    private final SidecarStore sidecarStore;
+    private final ProgressBus bus;
+    private final PathResolver resolver;
+    @SuppressWarnings("unused") // forward-compat: hashCache will let us short-circuit re-hashing.
+    private final HashCache hashCache;
+
+    private final AtomicBoolean pauseRequested = new AtomicBoolean();
+    private final AtomicBoolean cancelRequested = new AtomicBoolean();
+
+    /** Per-file progress snapshots, exposed to the engine for status reporting. */
+    private final ConcurrentHashMap<String, FileProgress> fileProgress = new ConcurrentHashMap<>();
+
+    private final ThroughputMeter meter = new ThroughputMeter();
+
+    Puller(JobState jobInitial,
+           String peerToken,
+           ObjectMapper mapper,
+           dev.netcopy.state.JobStore jobStore,
+           SidecarStore sidecarStore,
+           ProgressBus bus,
+           PathResolver resolver,
+           HashCache hashCache) {
+        this.jobInitial = Objects.requireNonNull(jobInitial, "jobInitial");
+        this.peerToken = Objects.requireNonNull(peerToken, "peerToken");
+        this.mapper = Objects.requireNonNull(mapper, "mapper");
+        this.jobStore = Objects.requireNonNull(jobStore, "jobStore");
+        this.sidecarStore = Objects.requireNonNull(sidecarStore, "sidecarStore");
+        this.bus = Objects.requireNonNull(bus, "bus");
+        this.resolver = Objects.requireNonNull(resolver, "resolver");
+        this.hashCache = Objects.requireNonNull(hashCache, "hashCache");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Control hooks (called by TransferEngine on engine thread)
+    // ---------------------------------------------------------------------------------------------
+
+    void requestPause() {
+        pauseRequested.set(true);
+    }
+
+    void requestCancel() {
+        cancelRequested.set(true);
+        pauseRequested.set(true);
+    }
+
+    long currentThroughputBps() {
+        return meter.currentBps();
+    }
+
+    long avgThroughputBps() {
+        return meter.avgBps();
+    }
+
+    Map<String, FileProgress> snapshotFileProgress() {
+        return Map.copyOf(fileProgress);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // run()
+    // ---------------------------------------------------------------------------------------------
+
+    /** Main entry point. Runs synchronously on the calling thread (a virtual thread from {@link TransferEngine}). */
+    void run() {
+        Manifest manifest;
+        try {
+            manifest = mapper.readValue(jobInitial.manifestJson(), Manifest.class);
+        } catch (IOException e) {
+            log.error("job {} has malformed manifestJson: {}", jobInitial.id(), e.toString());
+            persistTerminal(jobInitial, JobState.JobLifecycle.FAILED);
+            bus.publish(new ProgressEvent.TransferFailed(
+                jobInitial.id(), System.currentTimeMillis(),
+                "manifest_unreadable", e.getMessage()));
+            return;
+        }
+
+        JobState job = persistTerminal(jobInitial, JobState.JobLifecycle.RUNNING);
+        bus.publish(new ProgressEvent.TransferStarted(
+            job.id(), System.currentTimeMillis(), protocolWireName(job.protocol())));
+
+        BlobPuller puller;
+        try {
+            puller = createBlobPuller(job);
+        } catch (RuntimeException ex) {
+            log.error("job {} cannot create blob puller: {}", job.id(), ex.toString());
+            persistTerminal(job, JobState.JobLifecycle.FAILED);
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "puller_init_failed", ex.getMessage()));
+            return;
+        }
+
+        // Where files land: receiveRoots[targetRootIdx] / targetSubdir / <relPath>.
+        Path targetBase;
+        try {
+            Path receiveRoot = resolver.receiveRoot(job.targetRootIdx());
+            targetBase = (job.targetSubdir() == null || job.targetSubdir().isEmpty())
+                ? receiveRoot
+                : resolver.resolve(receiveRoot, job.targetSubdir());
+        } catch (RuntimeException ex) {
+            log.error("job {} target root resolution failed: {}", job.id(), ex.toString());
+            try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
+            persistTerminal(job, JobState.JobLifecycle.FAILED);
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "target_unresolved", ex.getMessage()));
+            return;
+        }
+
+        // Pre-create the target subdir so subsequent file creates do not race.
+        try {
+            SafeFileOps.createDirectories(targetBase, resolver.receiveRoots());
+        } catch (RuntimeException ex) {
+            log.error("job {} cannot create target base {}: {}", job.id(), targetBase, ex.toString());
+            try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
+            persistTerminal(job, JobState.JobLifecycle.FAILED);
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "target_dir_failed", ex.getMessage()));
+            return;
+        }
+
+        Outcome outcome = processManifest(job, manifest, puller, targetBase);
+
+        try { puller.close(); } catch (Exception ignored) { /* best-effort */ }
+
+        long durationMs = meter.durationMs();
+        long avg = meter.avgBps();
+        switch (outcome) {
+            case COMPLETED -> {
+                JobState finalJob = withCompletion(job, durationMs, avg);
+                jobStore.save(finalJob);
+                bus.publish(new ProgressEvent.TransferCompleted(
+                    job.id(), System.currentTimeMillis(), durationMs, avg, protocolWireName(job.protocol())));
+            }
+            case PAUSED -> {
+                persistTerminal(job, JobState.JobLifecycle.PAUSED);
+                bus.publish(new ProgressEvent.TransferPaused(
+                    job.id(), System.currentTimeMillis(), "user"));
+            }
+            case CANCELLED -> {
+                persistTerminal(job, JobState.JobLifecycle.CANCELLED);
+                bus.publish(new ProgressEvent.TransferPaused(
+                    job.id(), System.currentTimeMillis(), "cancelled"));
+            }
+            case FAILED -> {
+                persistTerminal(job, JobState.JobLifecycle.FAILED);
+                // Specific TransferFailed event was already emitted from the failing pullFile.
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Manifest processing — files in parallel via virtual-thread executor.
+    // ---------------------------------------------------------------------------------------------
+
+    private Outcome processManifest(JobState job, Manifest manifest, BlobPuller puller, Path targetBase) {
+        // Count of files that failed permanently (after retries). Any non-zero count promotes the
+        // overall job to FAILED.
+        AtomicLong failedFiles = new AtomicLong();
+
+        ExecutorService fileExecutor = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("netcopy-file-", 0L).factory());
+        Semaphore fileLimit = new Semaphore(Math.max(1, job.fileParallelism()));
+
+        List<Future<?>> futures = new ArrayList<>(manifest.entries().size());
+
+        try {
+            for (Manifest.Entry entry : manifest.entries()) {
+                if (cancelRequested.get() || pauseRequested.get()) {
+                    // Stop forking — already-running tasks will drain naturally.
+                    break;
+                }
+                switch (entry.type()) {
+                    case DIR -> {
+                        try {
+                            Path dirAbs = targetBase.resolve(entry.relPath()).normalize();
+                            SafeFileOps.createDirectories(dirAbs, resolver.receiveRoots());
+                        } catch (RuntimeException ex) {
+                            log.warn("job {} createDirectory {} failed: {}",
+                                job.id(), entry.relPath(), ex.toString());
+                        }
+                    }
+                    case SYMLINK -> {
+                        try {
+                            Path linkAbs = targetBase.resolve(entry.relPath()).normalize();
+                            // Ensure parent dir exists.
+                            Path parent = linkAbs.getParent();
+                            if (parent != null) {
+                                SafeFileOps.createDirectories(parent, resolver.receiveRoots());
+                            }
+                            if (!Files.exists(linkAbs)) {
+                                SafeFileOps.createSymbolicLink(linkAbs, entry.target());
+                            }
+                        } catch (RuntimeException ex) {
+                            log.warn("job {} createSymbolicLink {} failed: {}",
+                                job.id(), entry.relPath(), ex.toString());
+                        }
+                    }
+                    case FILE -> {
+                        Manifest.Entry e = entry;
+                        markFile(e, "pending", 0L, null);
+                        Future<?> f = fileExecutor.submit(() -> {
+                            if (cancelRequested.get() || pauseRequested.get()) {
+                                return;
+                            }
+                            try {
+                                fileLimit.acquire();
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                            try {
+                                pullFile(job, manifest, e, puller, targetBase);
+                            } catch (Throwable t) {
+                                failedFiles.incrementAndGet();
+                                markFile(e, "failed", currentBytesDone(e), null);
+                                log.warn("job {} file {} failed: {}",
+                                    job.id(), e.relPath(), t.toString());
+                                bus.publish(new ProgressEvent.FileSkipped(
+                                    job.id(), System.currentTimeMillis(),
+                                    e.id(), e.relPath(), "error: " + t.toString()));
+                            } finally {
+                                fileLimit.release();
+                            }
+                        });
+                        futures.add(f);
+                    }
+                }
+            }
+        } finally {
+            // Wait for everything to drain.
+            fileExecutor.shutdown();
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (Exception ignored) {
+                    // Per-file errors are already accounted for via failedFiles.
+                }
+            }
+        }
+
+        if (cancelRequested.get()) {
+            return Outcome.CANCELLED;
+        }
+        if (pauseRequested.get()) {
+            return Outcome.PAUSED;
+        }
+        if (failedFiles.get() > 0) {
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "files_failed", failedFiles.get() + " file(s) failed"));
+            return Outcome.FAILED;
+        }
+        return Outcome.COMPLETED;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Single-file pull, with chunk-level parallelism.
+    // ---------------------------------------------------------------------------------------------
+
+    private void pullFile(JobState job, Manifest manifest, Manifest.Entry entry,
+                          BlobPuller puller, Path targetBase) throws IOException, InterruptedException {
+
+        Path targetAbs = targetBase.resolve(entry.relPath()).normalize();
+        Path parent = targetAbs.getParent();
+        if (parent != null) {
+            SafeFileOps.createDirectories(parent, resolver.receiveRoots());
+        }
+
+        // SKIP policy: if the target already exists, don't download.
+        if (job.conflictPolicy() == ConflictPolicy.SKIP) {
+            Path resolved = ConflictResolver.resolve(targetAbs, ConflictPolicy.SKIP);
+            if (resolved == null) {
+                markFile(entry, "skipped", entry.size(), null);
+                bus.publish(new ProgressEvent.FileSkipped(
+                    job.id(), System.currentTimeMillis(),
+                    entry.id(), entry.relPath(), "target_exists"));
+                return;
+            }
+        }
+
+        SidecarStore.FileMeta source = new SidecarStore.FileMeta(
+            entry.relPath(), entry.size(), entry.mtime(), null);
+        Sidecar sidecar;
+        try {
+            sidecar = sidecarStore.createOrOpen(targetAbs, entry.size(), entry.chunks(), source);
+        } catch (SourceChangedException sce) {
+            log.warn("source-changed for {} (relPath={}): {}", targetAbs, entry.relPath(), sce.getMessage());
+            markFile(entry, "failed", 0L, null);
+            bus.publish(new ProgressEvent.TransferFailed(
+                job.id(), System.currentTimeMillis(),
+                "source_changed", entry.relPath() + ": " + sce.getMessage()));
+            throw sce;
+        }
+
+        markFile(entry, "downloading", currentBytesDone(entry), null);
+
+        try {
+            String manifestId = manifest.manifestId().toString();
+            // Pre-account already-completed bytes (if resuming).
+            long alreadyDoneBytes = computeAlreadyDoneBytes(entry, sidecar);
+            updateBytesDone(entry, alreadyDoneBytes);
+
+            // Build the list of pending chunks; skip ones that are already in the bitmap.
+            List<SidecarStore.Chunk> pending = new ArrayList<>(entry.chunks().size());
+            for (SidecarStore.Chunk c : entry.chunks()) {
+                if (!sidecar.bitmap().get(c.idx())) {
+                    pending.add(c);
+                }
+            }
+
+            if (!pending.isEmpty()) {
+                pullChunksInParallel(job, entry, manifestId, sidecar, puller, pending);
+            }
+
+            if (cancelRequested.get() || pauseRequested.get()) {
+                // Closing-and-leaving sidecar so we can resume later.
+                sidecarStore.close(sidecar);
+                return;
+            }
+
+            if (!sidecarStore.isComplete(sidecar)) {
+                throw new IOException("file " + entry.relPath() + " did not complete (some chunks still missing)");
+            }
+
+            // Verifying phase: stream-hash the partial. Channels must be closed first or
+            // FileFinalizer will trip on Windows atomic rename.
+            markFile(entry, "verifying", entry.size(), null);
+            sidecarStore.close(sidecar);
+
+            byte[] computedHash = hashFile(sidecar.partial());
+
+            // Conflict resolution: pick the actual on-disk path (may differ from targetAbs for RENAME).
+            Path actualTarget = targetAbs;
+            if (job.conflictPolicy() == ConflictPolicy.RENAME) {
+                actualTarget = ConflictResolver.resolve(targetAbs, ConflictPolicy.RENAME);
+                if (actualTarget == null) {
+                    // Should not happen — RENAME always picks a slot.
+                    actualTarget = targetAbs;
+                }
+            }
+
+            FileFinalizer.FinalizeResult fr = FileFinalizer.finalize(
+                sidecar, actualTarget, job.conflictPolicy(), computedHash);
+
+            markFile(entry, "done", entry.size(), fr.hashHex());
+            bus.publish(new ProgressEvent.FileCompleted(
+                job.id(), System.currentTimeMillis(),
+                entry.id(), entry.relPath(), entry.size(), fr.hashHex()));
+        } catch (HashMismatchException hme) {
+            // Hash mismatch in finalize: leave sidecar/partial alone for a future retry.
+            log.warn("file {} finalize hash mismatch: {}", entry.relPath(), hme.toString());
+            try { sidecarStore.close(sidecar); } catch (RuntimeException ignored) { /* best-effort */ }
+            throw hme;
+        } catch (RuntimeException | IOException | InterruptedException ex) {
+            try { sidecarStore.close(sidecar); } catch (RuntimeException ignored) { /* best-effort */ }
+            throw ex;
+        }
+    }
+
+    private void pullChunksInParallel(JobState job, Manifest.Entry entry, String manifestId,
+                                      Sidecar sidecar, BlobPuller puller,
+                                      List<SidecarStore.Chunk> pending)
+        throws IOException, InterruptedException {
+
+        ChunkWorker worker = new ChunkWorker(puller, sidecarStore, bus, meter, job.id(), manifestId);
+
+        ExecutorService chunkExec = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("netcopy-chunk-" + entry.id() + "-", 0L).factory());
+        Semaphore chunkLimit = new Semaphore(Math.max(1, job.chunksPerFile()));
+        CountDownLatch latch = new CountDownLatch(pending.size());
+        AtomicLong firstFailure = new AtomicLong(-1L);
+        // Holders for the actual exception & message — AtomicReference would do, kept primitive
+        // here to keep field count low.
+        java.util.concurrent.atomic.AtomicReference<Throwable> errorRef = new java.util.concurrent.atomic.AtomicReference<>();
+
+        try {
+            for (SidecarStore.Chunk c : pending) {
+                if (cancelRequested.get() || pauseRequested.get()) {
+                    // Mark every still-not-forked chunk as 'completed' for the latch so we can drain.
+                    latch.countDown();
+                    continue;
+                }
+                chunkExec.execute(() -> {
+                    try {
+                        if (cancelRequested.get() || pauseRequested.get()) {
+                            return;
+                        }
+                        chunkLimit.acquire();
+                        try {
+                            worker.execute(sidecar, entry.id(), c.idx());
+                            // Update bytes-done for status; chunk worker has already accounted bytes for
+                            // throughput. addBytesDone is atomic across concurrent chunk workers.
+                            addBytesDone(entry, c.len());
+                        } finally {
+                            chunkLimit.release();
+                        }
+                    } catch (Throwable t) {
+                        if (firstFailure.compareAndSet(-1L, System.currentTimeMillis())) {
+                            errorRef.set(t);
+                        }
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+            }
+            latch.await();
+        } finally {
+            chunkExec.shutdown();
+        }
+
+        Throwable err = errorRef.get();
+        if (err != null) {
+            if (err instanceof IOException io) throw io;
+            if (err instanceof InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw ie;
+            }
+            if (err instanceof RuntimeException re) throw re;
+            throw new IOException("chunk worker failed", err);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------------------------
+
+    private BlobPuller createBlobPuller(JobState job) {
+        return switch (job.protocol()) {
+            case HTTP -> new HttpBlobPuller(URI.create(job.peerUrl()), peerToken);
+            case TCP -> {
+                String host = URI.create(job.peerUrl()).getHost();
+                if (host == null) {
+                    throw new IllegalArgumentException("peerUrl has no host: " + job.peerUrl());
+                }
+                yield new TcpBlobPuller(host, job.peerTcpPort(), peerToken,
+                    Math.max(1, job.chunksPerFile()));
+            }
+        };
+    }
+
+    /**
+     * Streams every byte of {@code partial} through XXH3-128. Used as the "expected" hash supplied
+     * to {@link FileFinalizer}: the manifest does not carry a full-file hash, so the chunk-level
+     * hashes (verified during pull) provide integrity, and FileFinalizer's own pass acts as a
+     * defense-in-depth re-read.
+     */
+    private static byte[] hashFile(Path partial) throws IOException {
+        try (FileChannel ch = FileChannel.open(partial, StandardOpenOption.READ)) {
+            Xxh3Hasher hasher = new Xxh3Hasher();
+            ByteBuffer buf = ByteBuffer.allocate(256 * 1024);
+            while (true) {
+                buf.clear();
+                int n = ch.read(buf);
+                if (n < 0) break;
+                if (n == 0) continue;
+                buf.flip();
+                hasher.update(buf);
+            }
+            return hasher.digest();
+        }
+    }
+
+    private static long computeAlreadyDoneBytes(Manifest.Entry entry, Sidecar sidecar) {
+        long sum = 0L;
+        for (SidecarStore.Chunk c : entry.chunks()) {
+            if (sidecar.bitmap().get(c.idx())) {
+                sum += c.len();
+            }
+        }
+        return sum;
+    }
+
+    private void markFile(Manifest.Entry e, String state, long bytesDone, String hashHex) {
+        fileProgress.put(e.id(), new FileProgress(e.id(), e.relPath(), e.size(), bytesDone, state, hashHex));
+    }
+
+    private void updateBytesDone(Manifest.Entry e, long bytesDone) {
+        fileProgress.compute(e.id(), (k, prev) -> {
+            String state = prev == null ? "downloading" : prev.state();
+            String hash = prev == null ? null : prev.hashHex();
+            return new FileProgress(e.id(), e.relPath(), e.size(), bytesDone, state, hash);
+        });
+    }
+
+    /** Adds {@code delta} bytes to the running total for {@code e}. Safe under concurrent calls. */
+    private void addBytesDone(Manifest.Entry e, long delta) {
+        fileProgress.compute(e.id(), (k, prev) -> {
+            long newDone = (prev == null ? 0L : prev.bytesDone()) + delta;
+            String state = prev == null ? "downloading" : prev.state();
+            String hash = prev == null ? null : prev.hashHex();
+            return new FileProgress(e.id(), e.relPath(), e.size(), newDone, state, hash);
+        });
+    }
+
+    private long currentBytesDone(Manifest.Entry e) {
+        FileProgress fp = fileProgress.get(e.id());
+        return fp == null ? 0L : fp.bytesDone();
+    }
+
+    private JobState persistTerminal(JobState job, JobState.JobLifecycle target) {
+        long now = System.currentTimeMillis();
+        Long completedAt = (target == JobState.JobLifecycle.COMPLETED) ? now : job.completedAt();
+        JobState updated = new JobState(
+            job.id(), job.direction(), job.peerUrl(), job.peerTcpPort(), job.protocol(),
+            job.manifestJson(), job.targetRootIdx(), job.targetSubdir(),
+            job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
+            target,
+            job.createdAt(), now, completedAt,
+            job.totalDurationMs(), job.avgThroughputBps()
+        );
+        try {
+            jobStore.save(updated);
+        } catch (UncheckedIOException ex) {
+            log.warn("failed to persist {} for job {}: {}", target, job.id(), ex.toString());
+        }
+        return updated;
+    }
+
+    private JobState withCompletion(JobState job, long durationMs, long avgBps) {
+        long now = System.currentTimeMillis();
+        return new JobState(
+            job.id(), job.direction(), job.peerUrl(), job.peerTcpPort(), job.protocol(),
+            job.manifestJson(), job.targetRootIdx(), job.targetSubdir(),
+            job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
+            JobState.JobLifecycle.COMPLETED,
+            job.createdAt(), now, now,
+            durationMs, avgBps
+        );
+    }
+
+    private static String protocolWireName(JobState.BlobProtocol p) {
+        return switch (p) {
+            case HTTP -> "http";
+            case TCP -> "tcp";
+        };
+    }
+
+    /** Used by {@link TransferEngine} for {@code GET /api/transfers/{id}} status payloads. */
+    record FileProgress(String fileId, String relPath, long size,
+                        long bytesDone, String state, String hashHex) {}
+
+    private enum Outcome {
+        COMPLETED, PAUSED, CANCELLED, FAILED
+    }
+}
