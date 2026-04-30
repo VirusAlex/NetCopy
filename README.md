@@ -27,58 +27,56 @@ container (recommended — no JDK install) or a plain JAR.
 ### Docker (no JDK required)
 
 ```bash
-mkdir -p ~/.netcopy/state
 docker run -d --name netcopy \
-    --user "$(id -u):$(id -g)" \
+    -e PUID=$(id -u) -e PGID=$(id -g) \
     -p 7777:7777 -p 7778:7778 \
     -v /srv/share:/share:ro \
     -v /srv/incoming:/incoming \
-    -v ~/.netcopy/state:/var/lib/netcopy \
+    -v netcopy-state:/var/lib/netcopy \
     ghcr.io/virusalex/netcopy:latest
 docker logs netcopy | head            # grab the auto-generated token
 ```
 
 The image always serves the host paths mounted at `/share` (read-only,
 exposed to the peer) and `/incoming` (the destination for incoming files).
-`/var/lib/netcopy` holds resume state — **use a bind-mount** to a host
-directory you own, NOT a Docker named volume. Docker creates named-volume
-mount points as root, which blocks unprivileged container users (which is
-what `--user "$(id -u):$(id -g)"` makes you) from writing into them. A
-bind-mount to `~/.netcopy/state` (created by you) keeps ownership sane.
+`/var/lib/netcopy` holds resume state and should be a named volume or a
+host bind-mount so it survives container restarts.
 
-To pin a specific version, use `ghcr.io/virusalex/netcopy:0.2.4` (or
+To pin a specific version, use `ghcr.io/virusalex/netcopy:0.2.7` (or
 `:main` for the rolling pre-release built from the latest `main` commit).
 
-#### File ownership: run as the host user
+#### File ownership: PUID / PGID
 
-The image's `Dockerfile` sets `USER 10001:10001` (a service-account uid
-that doesn't exist on most hosts). Without `--user`, every file NetCopy
-writes to `/incoming` will be owned by uid `10001`, and you'll need
-`sudo` to read or move them as your real user. **Always pass
-`--user "$(id -u):$(id -g)"`** so the container runs as you and the
-created files are owned by you.
+The image's entrypoint starts as root, chowns `/var/lib/netcopy` to the
+uid/gid you pass via `PUID` / `PGID`, then drops privileges via `gosu`
+before launching the JVM. Result: files NetCopy writes to `/incoming`
+end up owned by your real user, no `sudo` needed afterwards. Defaults are
+`PUID=10001` / `PGID=10001` for backward compatibility with images
+before v0.2.7.
 
-If you've already run NetCopy without `--user` and have files (in
-`/incoming`) owned by `10001`:
+This works equally well with a **named volume** (`-v netcopy-state:/var/lib/netcopy`)
+or a **bind-mount** (`-v ~/.netcopy/state:/var/lib/netcopy`) — the entrypoint
+chowns whichever you mount. Bind-mounts whose host directory doesn't yet
+exist get auto-created by Docker as root and chowned at first run.
+
+If you'd been running NetCopy without `PUID`/`PGID` (i.e. on the legacy
+default uid `10001`) and have receive-root files owned by `10001`, take
+ownership once:
 
 ```bash
 sudo chown -R "$(id -u):$(id -g)" /srv/incoming
 ```
 
-Then re-run with `--user` and you're back to normal Unix permissions.
+Then re-run with `-e PUID=$(id -u) -e PGID=$(id -g)` and you're on
+normal Unix permissions going forward.
 
-If you'd been using a Docker **named volume** for state (`-v
-netcopy-state:/var/lib/netcopy` from older docs), `docker volume rm` it
-and switch to a host bind-mount as shown above — chown'ing the named
-volume's contents won't help because the parent mountpoint stays
-root-owned by Docker, so a freshly-volumed run still can't write into
-it. Migrating in-flight transfers across that switch is not currently
-supported; cancel them in the UI before swapping the mount.
+##### Advanced: explicit `--user`
 
-Alternative: if you really want files to belong to a different non-root
-user (e.g. a dedicated `media` account), pass that uid/gid instead —
-e.g. `--user 1500:1500`. The container only needs read access to
-`/share` and read+write to `/incoming` and `/var/lib/netcopy`.
+`docker run --user "$(id -u):$(id -g)" ...` still works. The entrypoint
+detects "I'm not root" and skips the chown / gosu step — the caller is
+then responsible for ensuring the state directory is writable by the
+chosen uid (typically a host-owned bind-mount, NOT a fresh named volume,
+which Docker creates as root).
 
 ### Plain JAR (needs JDK 25)
 
