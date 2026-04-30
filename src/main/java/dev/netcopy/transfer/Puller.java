@@ -159,6 +159,21 @@ final class Puller {
         log.info("job {} manifest parsed: {} entries, {} bytes total",
                  jobInitial.id(), manifest.entries().size(), manifest.totalBytes());
 
+        // Re-register the manifest with the source. The receiver's manifestJson is the
+        // authoritative copy; the source-side ManifestRegistry is in-memory only and gets
+        // wiped on every JVM/container restart. Without this re-register call, every Resume
+        // after a source restart would have all REQUEST frames bounce with "manifest not
+        // found" and the transfer would fail immediately. Soft-fail on errors: an older
+        // source that doesn't expose this endpoint (404) might still have the manifest from
+        // the original POST /api/manifest, in which case the pulls will work; if it doesn't,
+        // the existing BlobNotFoundException path takes over with a clear message.
+        try {
+            registerManifestWithSource(jobInitial, manifest);
+        } catch (RuntimeException ex) {
+            log.warn("job {} could not re-register manifest with source ({}): {} — proceeding anyway",
+                     jobInitial.id(), jobInitial.peerUrl(), ex.toString());
+        }
+
         JobState job = persistTerminal(jobInitial, JobState.JobLifecycle.RUNNING);
         bus.publish(new ProgressEvent.ManifestReady(
             job.id(), System.currentTimeMillis(),
@@ -771,6 +786,54 @@ final class Puller {
             case HTTP -> "http";
             case TCP -> "tcp";
         };
+    }
+
+    /**
+     * POSTs the current manifest JSON to {@code <peerUrl>/api/manifest/register} so the source
+     * has a guaranteed-fresh entry in its in-memory {@link dev.netcopy.server.ManifestRegistry},
+     * even if the source process was restarted since the manifest was originally planned. Uses
+     * a short-lived HttpClient because this is a one-shot call per job start.
+     *
+     * <p>Soft-fails: every outcome other than 2xx is logged at WARN and we continue. The pull
+     * loop has its own {@code BlobNotFoundException} path that surfaces whatever the source
+     * actually says when it can't find the manifest, which gives the user a clearer signal
+     * than failing fast here.
+     */
+    private void registerManifestWithSource(JobState job, Manifest manifest) {
+        java.net.URI base = java.net.URI.create(job.peerUrl());
+        java.net.URI url = base.resolve("/api/manifest/register");
+        String body;
+        try {
+            body = mapper.writeValueAsString(manifest);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new RuntimeException("failed to serialize manifest for re-register", e);
+        }
+        java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder(url)
+            .header("Content-Type", "application/json")
+            .header("X-NetCopy-Token", peerToken == null ? "" : peerToken)
+            .timeout(java.time.Duration.ofSeconds(15))
+            .POST(java.net.http.HttpRequest.BodyPublishers.ofString(body, java.nio.charset.StandardCharsets.UTF_8))
+            .build();
+        try (java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
+                .connectTimeout(java.time.Duration.ofSeconds(10))
+                .build()) {
+            java.net.http.HttpResponse<String> r = client.send(req,
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+            int s = r.statusCode();
+            if (s >= 200 && s < 300) {
+                log.info("job {} manifest re-registered with source ({}): HTTP {}",
+                         job.id(), url, s);
+            } else {
+                log.warn("job {} manifest re-register returned HTTP {}: {}",
+                         job.id(), s, r.body());
+            }
+        } catch (java.io.IOException ioe) {
+            throw new RuntimeException("io error talking to source: " + ioe.getMessage(), ioe);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("interrupted while re-registering manifest", ie);
+        }
     }
 
     /** Used by {@link TransferEngine} for {@code GET /api/transfers/{id}} status payloads. */
