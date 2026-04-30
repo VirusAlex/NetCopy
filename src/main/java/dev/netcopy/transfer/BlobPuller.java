@@ -27,7 +27,7 @@ import dev.netcopy.hash.HashMismatchException;
  * frame) and the computed digest does not match it, implementations must throw
  * {@link HashMismatchException} so the caller can retry.
  */
-public interface BlobPuller {
+public interface BlobPuller extends AutoCloseable {
 
     /**
      * Pulls bytes {@code [offset, offset+length)} of {@code (manifestId, fileId)} from the peer
