@@ -623,7 +623,8 @@ final class Puller {
             if ("done".equals(state) || "skipped".equals(state) || "failed".equals(state)) {
                 filesDoneTotal += 1;
             } else if ("downloading".equals(state) || "verifying".equals(state)) {
-                active.add(new ProgressEvent.FileSnapshot(e.id(), e.relPath(), bytesDone, e.size()));
+                active.add(new ProgressEvent.FileSnapshot(
+                    e.id(), e.relPath(), bytesDone, e.size(), state));
             }
         }
         bus.publish(new ProgressEvent.TransferProgress(

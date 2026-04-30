@@ -315,11 +315,15 @@
         <div class="drawer-section">
             <h4>Active</h4>
             <template x-for="t in $store.app.activeTransfers()" :key="t.id">
-                <div class="transfer-card">
-                    <div class="transfer-card-head">
+                <div class="transfer-card" @click.self="$store.app.openDetail(t.id)" style="cursor:pointer">
+                    <div class="transfer-card-head" @click.self="$store.app.openDetail(t.id)" style="cursor:pointer">
                         <span class="badge" :class="'proto-' + t.protocol" x-text="t.protocol.toUpperCase()"></span>
                         <span class="transfer-id" x-text="shortId(t.id)"></span>
-                        <span class="transfer-state" x-text="t.state"></span>
+                        <!-- Swap the lifecycle label for "verifying..." while the puller is in
+                             the post-pull SHA-256 pass; otherwise the card reads "running" with
+                             100 % bytes for tens of seconds and looks frozen. -->
+                        <span class="transfer-state"
+                              x-text="isVerifying(t) ? 'verifying' : t.state"></span>
                         <span class="transfer-files">
                             <span x-text="t.filesDone + ' / ' + t.totalFiles + ' files'"></span>
                         </span>
@@ -369,8 +373,10 @@
                         x-show="$store.app.completedTransfers().length > 0">Clear completed</button>
             </div>
             <template x-for="t in $store.app.completedTransfers()" :key="t.id">
-                <div class="transfer-card done" :class="'state-' + t.state">
-                    <div class="transfer-card-head">
+                <div class="transfer-card done" :class="'state-' + t.state"
+                     @click.self="$store.app.openDetail(t.id)" style="cursor:pointer">
+                    <div class="transfer-card-head"
+                         @click.self="$store.app.openDetail(t.id)" style="cursor:pointer">
                         <span class="badge" :class="'proto-' + t.protocol" x-text="t.protocol.toUpperCase()"></span>
                         <span class="transfer-id" x-text="shortId(t.id)"></span>
                         <span class="transfer-state" x-text="t.state"></span>
@@ -427,6 +433,128 @@
         </div>
     </div>
 </aside>
+
+<!-- Transfer detail modal -->
+<!--
+    Reads from $store.app.selectedTransfer() — a derived getter that looks up the
+    selected id in the transfers array, so reactive WS updates flow into the modal
+    automatically without any per-modal subscription. Backed by a one-shot GET
+    /api/transfers/{id} on open() to populate the per-file table (which the
+    streamed TransferProgress events don't carry — they only include
+    actively-downloading files in currentFiles).
+-->
+<div class="modal-backdrop"
+     x-show="$store.app.selectedTransferId"
+     x-cloak
+     @click.self="$store.app.closeDetail()"
+     x-data="transferDrawer()">
+    <div class="modal modal-detail" x-show="$store.app.selectedTransfer()" x-data>
+        <template x-if="$store.app.selectedTransfer()">
+            <div>
+                <header class="modal-header">
+                    <h3>
+                        Transfer
+                        <span class="transfer-id" x-text="shortId($store.app.selectedTransfer().id)"></span>
+                        <span class="badge"
+                              :class="'proto-' + $store.app.selectedTransfer().protocol"
+                              x-text="$store.app.selectedTransfer().protocol.toUpperCase()"></span>
+                        <span class="transfer-state"
+                              x-text="isVerifying($store.app.selectedTransfer()) ? 'verifying' : $store.app.selectedTransfer().state"></span>
+                    </h3>
+                    <button class="btn ghost" @click="$store.app.closeDetail()">&times;</button>
+                </header>
+
+                <div class="modal-body">
+                    <div class="detail-summary">
+                        <div>
+                            <span class="hint">Bytes</span>
+                            <strong>
+                                <span x-text="formatBytes($store.app.selectedTransfer().bytesDone)"></span>
+                                /
+                                <span x-text="formatBytes($store.app.selectedTransfer().totalBytes)"></span>
+                                (<span x-text="percent($store.app.selectedTransfer()) + '%'"></span>)
+                            </strong>
+                        </div>
+                        <div>
+                            <span class="hint">Files</span>
+                            <strong>
+                                <span x-text="$store.app.selectedTransfer().filesDone"></span>
+                                /
+                                <span x-text="$store.app.selectedTransfer().totalFiles"></span>
+                            </strong>
+                        </div>
+                        <div>
+                            <span class="hint">Throughput</span>
+                            <strong x-text="formatBps($store.app.selectedTransfer().currentThroughputBps) + ' / ' + formatBps($store.app.selectedTransfer().avgThroughputBps) + ' avg'"></strong>
+                        </div>
+                        <div>
+                            <span class="hint">Peer</span>
+                            <strong x-text="$store.app.selectedTransfer().peerUrl || '—'"></strong>
+                        </div>
+                        <div>
+                            <span class="hint">Owner</span>
+                            <strong x-text="$store.app.selectedTransfer().host || '?'"></strong>
+                        </div>
+                        <div x-show="$store.app.selectedTransfer().totalDurationMs">
+                            <span class="hint">Duration</span>
+                            <strong x-text="formatDuration($store.app.selectedTransfer().totalDurationMs)"></strong>
+                        </div>
+                        <div x-show="$store.app.selectedTransfer().failureReason" class="full">
+                            <span class="hint">Failure</span>
+                            <strong class="failure" x-text="$store.app.selectedTransfer().failureReason"></strong>
+                        </div>
+                    </div>
+
+                    <div class="progressbar"
+                         x-show="$store.app.selectedTransfer().totalBytes > 0">
+                        <div class="progressbar-fill"
+                             :style="'width:' + percent($store.app.selectedTransfer()) + '%'"></div>
+                    </div>
+
+                    <div class="detail-files-head">
+                        <h4>Files</h4>
+                        <span class="hint"
+                              x-show="$store.app.selectedTransfer().files === null">loading…</span>
+                        <span class="hint"
+                              x-show="Array.isArray($store.app.selectedTransfer().files)"
+                              x-text="$store.app.selectedTransfer().files ? $store.app.selectedTransfer().files.length + ' total' : ''"></span>
+                    </div>
+                    <div class="detail-files">
+                        <template x-for="f in ($store.app.selectedTransfer().files || [])" :key="f.id">
+                            <div class="detail-file-row" :class="'file-state-' + (f.state || 'pending')">
+                                <span class="file-state-badge" x-text="f.state || 'pending'"></span>
+                                <span class="file-rel" x-text="f.relPath" :title="f.relPath"></span>
+                                <span class="file-size" x-text="formatBytes(f.bytesDone) + ' / ' + formatBytes(f.size)"></span>
+                                <span class="file-pct"
+                                      x-text="(f.size ? Math.min(100, Math.round((f.bytesDone || 0) * 100 / f.size)) : 0) + '%'"></span>
+                            </div>
+                        </template>
+                        <div class="drawer-empty"
+                             x-show="Array.isArray($store.app.selectedTransfer().files) && $store.app.selectedTransfer().files.length === 0">
+                            (no files)
+                        </div>
+                    </div>
+                </div>
+
+                <footer class="modal-footer">
+                    <button class="btn small"
+                            x-show="$store.app.selectedTransfer().state === 'running'"
+                            @click="pause($store.app.selectedTransfer())">Pause</button>
+                    <button class="btn small"
+                            x-show="['paused','cancelled','failed'].includes($store.app.selectedTransfer().state)"
+                            @click="resume($store.app.selectedTransfer())">Resume</button>
+                    <button class="btn small danger"
+                            x-show="!['completed','cancelled','failed'].includes($store.app.selectedTransfer().state)"
+                            @click="cancel($store.app.selectedTransfer())">Cancel</button>
+                    <button class="btn small ghost"
+                            x-show="['completed','cancelled','failed'].includes($store.app.selectedTransfer().state)"
+                            @click="$store.app.dismiss($store.app.selectedTransfer().id)">Dismiss</button>
+                    <button class="btn small ghost" @click="$store.app.closeDetail()">Close</button>
+                </footer>
+            </div>
+        </template>
+    </div>
+</div>
 
 </body>
 </html>

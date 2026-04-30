@@ -199,7 +199,7 @@ class InMemoryProgressBusTest {
             new ProgressEvent.ManifestReady("t", ts, "m-1", 1024L, 3),
             new ProgressEvent.TransferStarted("t", ts, "TCP"),
             new ProgressEvent.TransferProgress("t", ts, 100L, 1000L, 1, 5, 1_000_000L, 800_000L,
-                List.of(new ProgressEvent.FileSnapshot("f-1", "a/b.txt", 50L, 100L))),
+                List.of(new ProgressEvent.FileSnapshot("f-1", "a/b.txt", 50L, 100L, "downloading"))),
             new ProgressEvent.ChunkCompleted("t", ts, "f-1", 0, 64L),
             new ProgressEvent.FileCompleted("t", ts, "f-1", "a/b.txt", 100L, "deadbeef"),
             new ProgressEvent.FileSkipped("t", ts, "f-2", "c.txt", "exists"),
