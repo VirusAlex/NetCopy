@@ -39,6 +39,8 @@ public final class FrameCodec {
     static final byte TYPE_DATA_END  = 0x06;
     static final byte TYPE_ERR       = 0x07;
     static final byte TYPE_BYE       = 0x08;
+    /** v2-only: end-of-stream carrying the per-request XXH3 hash. */
+    static final byte TYPE_DATA_END_V2 = 0x09;
 
     // Error codes returned in Frame.Err.
     public static final int ERR_INCOMPATIBLE_VERSION = 1001;
@@ -59,14 +61,15 @@ public final class FrameCodec {
      */
     public static void write(WritableByteChannel ch, Frame frame) throws IOException {
         switch (frame) {
-            case Frame.Hello h    -> writeHello(ch, h);
-            case Frame.HelloOk h  -> writeHelloOk(ch, h);
-            case Frame.Request r  -> writeRequest(ch, r);
-            case Frame.DataHead d -> writeDataHead(ch, d);
-            case Frame.Data d     -> writeData(ch, d);
-            case Frame.DataEnd d  -> writeDataEnd(ch, d);
-            case Frame.Err e      -> writeErr(ch, e);
-            case Frame.Bye _      -> writeBye(ch);
+            case Frame.Hello h     -> writeHello(ch, h);
+            case Frame.HelloOk h   -> writeHelloOk(ch, h);
+            case Frame.Request r   -> writeRequest(ch, r);
+            case Frame.DataHead d  -> writeDataHead(ch, d);
+            case Frame.Data d      -> writeData(ch, d);
+            case Frame.DataEnd d   -> writeDataEnd(ch, d);
+            case Frame.DataEndV2 d -> writeDataEndV2(ch, d);
+            case Frame.Err e       -> writeErr(ch, e);
+            case Frame.Bye _       -> writeBye(ch);
         }
     }
 
@@ -164,6 +167,20 @@ public final class FrameCodec {
         writeFully(ch, buf);
     }
 
+    private static void writeDataEndV2(WritableByteChannel ch, Frame.DataEndV2 f) throws IOException {
+        if (f.xxh3() == null || f.xxh3().length != 16) {
+            throw new IOException("DataEndV2 xxh3 must be 16 bytes");
+        }
+        int payloadLen = 4 + 16;
+        ensureWithinLimit(payloadLen, TYPE_DATA_END_V2);
+        ByteBuffer buf = newBuffer(HEADER_SIZE + payloadLen);
+        putHeader(buf, payloadLen, TYPE_DATA_END_V2);
+        buf.putInt(f.reqId());
+        buf.put(f.xxh3());
+        buf.flip();
+        writeFully(ch, buf);
+    }
+
     private static void writeErr(WritableByteChannel ch, Frame.Err f) throws IOException {
         if ((f.code() & 0xFFFF0000) != 0) {
             throw new IOException("err code out of u16 range: " + f.code());
@@ -255,15 +272,16 @@ public final class FrameCodec {
         payload.flip();
 
         return switch (type) {
-            case TYPE_HELLO     -> decodeHello(payload, payloadLen);
-            case TYPE_HELLO_OK  -> decodeHelloOk(payload, payloadLen);
-            case TYPE_REQUEST   -> decodeRequest(payload, payloadLen);
-            case TYPE_DATA_HEAD -> decodeDataHead(payload, payloadLen);
-            case TYPE_DATA      -> decodeData(payload, payloadLen);
-            case TYPE_DATA_END  -> decodeDataEnd(payload, payloadLen);
-            case TYPE_ERR       -> decodeErr(payload, payloadLen);
-            case TYPE_BYE       -> decodeBye(payloadLen);
-            default             -> throw new IOException("unknown frame type: " + (type & 0xFF));
+            case TYPE_HELLO       -> decodeHello(payload, payloadLen);
+            case TYPE_HELLO_OK    -> decodeHelloOk(payload, payloadLen);
+            case TYPE_REQUEST     -> decodeRequest(payload, payloadLen);
+            case TYPE_DATA_HEAD   -> decodeDataHead(payload, payloadLen);
+            case TYPE_DATA        -> decodeData(payload, payloadLen);
+            case TYPE_DATA_END    -> decodeDataEnd(payload, payloadLen);
+            case TYPE_DATA_END_V2 -> decodeDataEndV2(payload, payloadLen);
+            case TYPE_ERR         -> decodeErr(payload, payloadLen);
+            case TYPE_BYE         -> decodeBye(payloadLen);
+            default               -> throw new IOException("unknown frame type: " + (type & 0xFF));
         };
     }
 
@@ -337,6 +355,16 @@ public final class FrameCodec {
             throw new IOException("DATA_END payload must be 4 bytes, got " + payloadLen);
         }
         return new Frame.DataEnd(p.getInt());
+    }
+
+    private static Frame.DataEndV2 decodeDataEndV2(ByteBuffer p, int payloadLen) throws IOException {
+        if (payloadLen != 4 + 16) {
+            throw new IOException("DATA_END_V2 payload must be 20 bytes, got " + payloadLen);
+        }
+        int reqId = p.getInt();
+        byte[] xxh3 = new byte[16];
+        p.get(xxh3);
+        return new Frame.DataEndV2(reqId, xxh3);
     }
 
     private static Frame.Err decodeErr(ByteBuffer p, int payloadLen) throws IOException {

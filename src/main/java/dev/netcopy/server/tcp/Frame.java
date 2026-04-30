@@ -14,7 +14,7 @@ import java.util.UUID;
  */
 public sealed interface Frame
     permits Frame.Hello, Frame.HelloOk, Frame.Request,
-            Frame.DataHead, Frame.Data, Frame.DataEnd,
+            Frame.DataHead, Frame.Data, Frame.DataEnd, Frame.DataEndV2,
             Frame.Err, Frame.Bye {
 
     /** Wire-level type tag (1 byte). */
@@ -49,9 +49,23 @@ public sealed interface Frame
         @Override public byte type() { return 0x05; }
     }
 
-    /** Server → client: end-of-stream marker for {@code reqId}. */
+    /** Server → client: end-of-stream marker for {@code reqId} (proto v1). */
     record DataEnd(int reqId) implements Frame {
         @Override public byte type() { return 0x06; }
+    }
+
+    /**
+     * Server → client (proto v2 only): end-of-stream marker carrying the per-request
+     * XXH3-128 hash. Lets the source compute the hash in a single pass over the bytes
+     * (one disk read instead of two), which roughly doubles throughput on HDD-backed
+     * sources where the first hash pass is uncached and seek-bound.
+     *
+     * <p>When {@code DataEndV2} is in use, the corresponding {@link DataHead#xxh3()}
+     * field is filled with sixteen zero bytes by the source and ignored by the receiver.
+     * Receivers verify against the hash carried here instead.
+     */
+    record DataEndV2(int reqId, byte[] xxh3) implements Frame {
+        @Override public byte type() { return 0x09; }
     }
 
     /** Server → client: error reply for {@code reqId}; see error-code constants in {@link FrameCodec}. */

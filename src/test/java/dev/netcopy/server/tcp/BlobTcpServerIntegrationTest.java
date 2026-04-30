@@ -202,12 +202,33 @@ class BlobTcpServerIntegrationTest {
 
     @Test
     void incompatibleProtoVerReturnsErrAndCloses() throws IOException {
+        // v0.3.0 introduced version negotiation: clients > server's max are accepted and
+        // negotiated DOWN to the server's max (so future clients keep working with older
+        // sources). The test now uses protoVer=0, which IS still rejected because there
+        // is no v0.
         try (SocketChannel ch = connect()) {
-            FrameCodec.write(ch, new Frame.Hello((byte) 99, TOKEN));
+            FrameCodec.write(ch, new Frame.Hello((byte) 0, TOKEN));
             Frame reply = FrameCodec.read(ch);
             assertInstanceOf(Frame.Err.class, reply);
             assertEquals(FrameCodec.ERR_INCOMPATIBLE_VERSION, ((Frame.Err) reply).code());
             assertNull(FrameCodec.read(ch));
+        }
+    }
+
+    @Test
+    void newerClientProtoVerNegotiatesDownToServerMax() throws IOException {
+        // A future-version client (e.g. protoVer=99) connecting to this server should
+        // succeed, with HelloOk reporting the server's actual max so the client knows
+        // which trailer format to expect.
+        try (SocketChannel ch = connect()) {
+            FrameCodec.write(ch, new Frame.Hello((byte) 99, TOKEN));
+            Frame reply = FrameCodec.read(ch);
+            assertInstanceOf(Frame.HelloOk.class, reply);
+            byte negotiated = ((Frame.HelloOk) reply).serverProtoVer();
+            // Server is currently v2; older builds report 1. Either is fine — we just
+            // assert the negotiated version is positive (real) and ≤ what we sent.
+            assertTrue(negotiated >= 1 && negotiated <= 99,
+                "expected 1 ≤ negotiatedVer ≤ 99, got " + (negotiated & 0xFF));
         }
     }
 
