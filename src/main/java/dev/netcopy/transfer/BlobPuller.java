@@ -9,12 +9,10 @@ import dev.netcopy.hash.HashMismatchException;
  * Pulls a contiguous byte range of a file from a peer and writes it directly into the local
  * sidecar's {@code data.partial} channel.
  *
- * <p>Implementations talk to a peer over a specific transport: the planned final set of
- * implementations is {@code HttpBlobPuller} (T3.2) and {@code TcpBlobPuller} (T3.3). Once both
- * exist, this interface will be tightened to {@code sealed permits HttpBlobPuller, TcpBlobPuller}
- * by the team lead during the Wave 3 wrap-up. Until then the interface stays non-sealed so the
- * single-file commit in T3.1 compiles without forward-declaring stubs that would later collide
- * with the real implementations.
+ * <p>The two production implementations are {@link HttpBlobPuller} (HTTP/1.1 with {@code Range:}
+ * requests) and {@link TcpBlobPuller} (binary frames over a long-lived TCP connection pool).
+ * The interface is intentionally <strong>not sealed</strong> so unit tests can supply
+ * lightweight in-memory implementations without going through the wire transport.
  *
  * <p>{@link #pullChunk} writes received bytes via positional
  * {@link FileChannel#write(java.nio.ByteBuffer, long) partialChannel.write(buf, offset+written)}
