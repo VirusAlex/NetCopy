@@ -2,7 +2,6 @@ package dev.netcopy.transfer;
 
 import dev.netcopy.fs.ConflictPolicy;
 import dev.netcopy.hash.HashMismatchException;
-import dev.netcopy.hash.Xxh3Hasher;
 import dev.netcopy.state.FileSidecarStore;
 import dev.netcopy.state.Sidecar;
 import dev.netcopy.state.SidecarStore;
@@ -44,7 +43,7 @@ class FileFinalizerTest {
         Path sidecarDir = sidecar.dir();
         Path partial = sidecar.partial();
 
-        byte[] expected = xxh3Of(payload);
+        byte[] expected = sha256Of(payload);
         store.close(sidecar);
 
         FileFinalizer.FinalizeResult result =
@@ -73,7 +72,7 @@ class FileFinalizerTest {
         Path sidecarDir = sidecar.dir();
         store.close(sidecar);
 
-        byte[] expected = xxh3Of(new byte[0]);
+        byte[] expected = sha256Of(new byte[0]);
         FileFinalizer.FinalizeResult result =
             FileFinalizer.finalize(sidecar, target, ConflictPolicy.OVERWRITE, expected);
 
@@ -99,9 +98,9 @@ class FileFinalizerTest {
         Path sidecarDir = sidecar.dir();
         store.close(sidecar);
 
-        byte[] wrongHash = xxh3Of(new byte[]{0x00});
+        byte[] wrongHash = sha256Of(new byte[]{0x00});
         // Sanity: must actually disagree.
-        assertFalse(java.util.Arrays.equals(wrongHash, xxh3Of(payload)));
+        assertFalse(java.util.Arrays.equals(wrongHash, sha256Of(payload)));
 
         assertThrows(HashMismatchException.class,
             () -> FileFinalizer.finalize(sidecar, target, ConflictPolicy.OVERWRITE, wrongHash));
@@ -130,7 +129,7 @@ class FileFinalizerTest {
         Path sidecarDir = sidecar.dir();
         store.close(sidecar);
 
-        FileFinalizer.finalize(sidecar, target, ConflictPolicy.OVERWRITE, xxh3Of(newBytes));
+        FileFinalizer.finalize(sidecar, target, ConflictPolicy.OVERWRITE, sha256Of(newBytes));
 
         assertArrayEquals(newBytes, Files.readAllBytes(target),
             "target should now hold the new payload, not the pre-existing one");
@@ -154,7 +153,7 @@ class FileFinalizerTest {
         store.close(sidecar);
 
         IOException ex = assertThrows(IOException.class,
-            () -> FileFinalizer.finalize(sidecar, target, ConflictPolicy.SKIP, xxh3Of(payload)));
+            () -> FileFinalizer.finalize(sidecar, target, ConflictPolicy.SKIP, sha256Of(payload)));
         assertTrue(ex instanceof FileAlreadyExistsException
                 || ex.getCause() instanceof FileAlreadyExistsException
                 || ex.getMessage().contains(target.toString()),
@@ -183,7 +182,7 @@ class FileFinalizerTest {
         store.close(sidecar);
 
         IOException ex = assertThrows(IOException.class,
-            () -> FileFinalizer.finalize(sidecar, target, ConflictPolicy.RENAME, xxh3Of(payload)));
+            () -> FileFinalizer.finalize(sidecar, target, ConflictPolicy.RENAME, sha256Of(payload)));
         assertTrue(ex instanceof FileAlreadyExistsException
                 || ex.getCause() instanceof FileAlreadyExistsException
                 || ex.getMessage().contains(target.toString()),
@@ -206,7 +205,7 @@ class FileFinalizerTest {
         Path sidecarDir = sidecar.dir();
         store.close(sidecar);
 
-        FileFinalizer.finalize(sidecar, freshTarget, ConflictPolicy.RENAME, xxh3Of(payload));
+        FileFinalizer.finalize(sidecar, freshTarget, ConflictPolicy.RENAME, sha256Of(payload));
         assertArrayEquals(payload, Files.readAllBytes(freshTarget));
         assertFalse(Files.exists(sidecarDir));
     }
@@ -252,10 +251,17 @@ class FileFinalizerTest {
         return sidecar;
     }
 
-    private static byte[] xxh3Of(byte[] data) {
-        Xxh3Hasher h = new Xxh3Hasher();
-        h.update(data, 0, data.length);
-        return h.digest();
+    /** Mirrors FileFinalizer.hashPartial / Puller.hashFile so the test's "expected" digest
+     *  always matches what those methods compute, regardless of the algorithm in use. We
+     *  switched from XXH3-128 to SHA-256 in the production code because Xxh3Hasher buffers
+     *  every byte and overflows Java's ~2 GiB array limit on multi-GiB files. */
+    private static byte[] sha256Of(byte[] data) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            return md.digest(data);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static byte[] randomBytes(int n, long seed) {

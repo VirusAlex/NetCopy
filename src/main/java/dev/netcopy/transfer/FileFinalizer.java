@@ -4,8 +4,6 @@ import dev.netcopy.fs.ConflictPolicy;
 import dev.netcopy.fs.SafeFileOps;
 import dev.netcopy.hash.ChunkVerifier;
 import dev.netcopy.hash.HashMismatchException;
-import dev.netcopy.hash.Hasher;
-import dev.netcopy.hash.Xxh3Hasher;
 import dev.netcopy.state.Sidecar;
 
 import java.io.IOException;
@@ -127,8 +125,21 @@ public final class FileFinalizer {
         return new FinalizeResult(HexFormat.of().formatHex(actualHash), size, target);
     }
 
+    /**
+     * Streams the full partial through SHA-256 and returns the 32-byte digest. Must mirror
+     * {@code Puller.hashFile} exactly — same algorithm, same buffer size, same loop — because
+     * the two outputs are compared by {@link ChunkVerifier#verify} and any divergence would
+     * fail every transfer. SHA-256 was picked over XXH3-128 because the project's
+     * {@code Xxh3Hasher} buffers all bytes into a {@code ByteArrayOutputStream} (it's designed
+     * for ≤ 32 MiB chunks) and overflows Java's array-size limit on multi-GB files.
+     */
     private static byte[] hashPartial(Path partial) throws IOException {
-        Hasher hasher = new Xxh3Hasher();
+        java.security.MessageDigest md;
+        try {
+            md = java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 missing from JDK", e);
+        }
         try (FileChannel ch = FileChannel.open(partial, StandardOpenOption.READ)) {
             ByteBuffer buf = ByteBuffer.allocate(READ_BUFFER_SIZE);
             while (true) {
@@ -143,10 +154,10 @@ public final class FileFinalizer {
                     continue;
                 }
                 buf.flip();
-                hasher.update(buf);
+                md.update(buf);
             }
         }
-        return hasher.digest();
+        return md.digest();
     }
 
     /**
