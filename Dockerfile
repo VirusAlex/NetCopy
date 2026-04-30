@@ -10,7 +10,7 @@
 ARG JAR_FILE=target/netcopy.jar
 ARG VERSION=dev
 
-FROM eclipse-temurin:25-jre-noble AS runtime
+FROM eclipse-temurin:25-jre-ubi10-minimal AS runtime
 
 # OCI labels filled in further by the workflow's --label flags.
 LABEL org.opencontainers.image.title="NetCopy"
@@ -18,18 +18,13 @@ LABEL org.opencontainers.image.description="Fast multi-stream file transfer betw
 LABEL org.opencontainers.image.source="https://github.com/VirusAlex/NetCopy"
 LABEL org.opencontainers.image.licenses="NOASSERTION"
 
-# Run as an unprivileged user. uid:gid 10001 is high enough not to collide
-# with the base image's pre-existing accounts (eclipse-temurin:25-jre-noble
-# already ships a uid:1000 'ubuntu' user). On a host bind-mount you can
-# either chown the host dir to 10001 or run the container with
-# `docker run --user $(id -u):$(id -g)` to override it.
-RUN groupadd --system --gid 10001 netcopy \
- && useradd  --system --uid 10001 --gid 10001 --home /var/lib/netcopy \
-             --shell /usr/sbin/nologin netcopy \
- && mkdir -p /var/lib/netcopy \
-             /share \
-             /incoming \
- && chown -R netcopy:netcopy /var/lib/netcopy /share /incoming
+# Run as an unprivileged numeric user. UBI minimal does not ship shadow-utils
+# (no groupadd/useradd) and we don't need a real /etc/passwd entry — Docker
+# accepts USER as a numeric uid:gid and the JVM does not consult getpwuid().
+# On a host bind-mount, either chown the host dir to 10001 or override at
+# runtime with `docker run --user $(id -u):$(id -g)`.
+RUN mkdir -p /var/lib/netcopy /share /incoming /opt/netcopy \
+ && chown -R 10001:10001 /var/lib/netcopy /share /incoming /opt/netcopy
 
 # Re-declare ARGs after FROM so the COPY below sees them.
 ARG JAR_FILE
@@ -37,12 +32,12 @@ ARG VERSION
 
 # The jar lands at a stable in-image path so the ENTRYPOINT does not depend
 # on the version.
-COPY --chown=netcopy:netcopy ${JAR_FILE} /opt/netcopy/netcopy.jar
+COPY --chown=10001:10001 ${JAR_FILE} /opt/netcopy/netcopy.jar
 
 ENV NETCOPY_VERSION=${VERSION}
 ENV JAVA_TOOL_OPTIONS=""
 
-USER netcopy:netcopy
+USER 10001:10001
 WORKDIR /var/lib/netcopy
 
 # 7777 control plane (HTTP + WS), 7778 binary TCP data plane.
