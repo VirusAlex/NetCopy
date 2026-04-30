@@ -25,3 +25,12 @@ jobs:
 
       - name: Build & test
         run: ./mvnw -B -ntp verify
+
+      - name: Upload netcopy.jar
+        if: success() && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: netcopy-jar
+          path: target/netcopy.jar
+          retention-days: 90
+          if-no-files-found: error

@@ -1,0 +1,29 @@
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} %-5level [%thread] %logger{20} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!--
+      Tests intentionally simulate transport errors and retries to exercise the retry logic
+      (ChunkWorker / HttpBlobPuller / TcpBlobPuller). The resulting WARN spam pollutes CI logs
+      with stack-trace-like fragments, even though everything is working as designed. Bump
+      these specific loggers to ERROR for tests; flip back to INFO/DEBUG when investigating
+      a real flaky test.
+    -->
+    <logger name="dev.netcopy.transfer.ChunkWorker"   level="ERROR"/>
+    <logger name="dev.netcopy.transfer.HttpBlobPuller" level="ERROR"/>
+    <logger name="dev.netcopy.transfer.TcpBlobPuller"  level="ERROR"/>
+    <logger name="dev.netcopy.transfer.TcpConnectionPool" level="ERROR"/>
+    <logger name="dev.netcopy.server.tcp.TcpConnectionHandler" level="ERROR"/>
+    <logger name="dev.netcopy.server.ProgressWebSocket" level="ERROR"/>
+
+    <!-- Jetty / Javalin lifecycle is noisy when many tests boot ephemeral servers. -->
+    <logger name="org.eclipse.jetty" level="WARN"/>
+    <logger name="io.javalin"        level="WARN"/>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>
