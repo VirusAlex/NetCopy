@@ -64,14 +64,17 @@ class ThroughputMeterTest {
             m.onBytes(chunk);
             now.addAndGet(100L); // advance 100 ms per chunk
         }
-        // 100 chunks of 10 MB consumed 100 * 100 ms = 10_000 ms (last advance is the
-        // duration "after" the final chunk).
+        // duration = lastMillis - startMillis (since v0.2.4 the meter uses the timestamp of
+        // the LAST onBytes call rather than wall-clock now, so avg doesn't decay during
+        // the post-pull verify phase). 100 chunks at start, start+100, … start+9900 →
+        // duration = 9900 ms, total bytes = 1 GB → avg slightly above 100 MB/s, still
+        // within the test's 10 % tolerance.
         long expected = 100L * 1024 * 1024; // 100 MB/s
         long avg = m.avgBps();
         long delta = Math.abs(avg - expected);
         assertTrue(delta * 100 / expected <= 10,
             "avgBps=" + avg + " expected ~" + expected + " (within 10%)");
-        assertEquals(10_000L, m.durationMs());
+        assertEquals(9_900L, m.durationMs());
     }
 
     @Test

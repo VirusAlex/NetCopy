@@ -57,11 +57,14 @@ function transferDrawer() {
             const f = t.currentFiles[0];
             const more = t.currentFiles.length > 1
                 ? ` (+${t.currentFiles.length - 1} more)` : '';
-            // Distinguish "downloading" from "verifying" because the latter can
-            // sit at 100 % bytes for tens of seconds on multi-GiB files (SHA-256
-            // streams the whole partial), and a stale "X 100%" label looks like
-            // the transfer hung. With state in FileSnapshot (v0.2.0+) we know.
+            // While verifying, show how far through the SHA-256 pass we are (0..100 %)
+            // so the user doesn't think the transfer hung — multi-GiB hashes can take
+            // ~80–160 s on HDD and used to look static.
             if (f.state === 'verifying') {
+                if (f.size && f.verifyBytesDone != null) {
+                    const pct = Math.min(100, Math.round((f.verifyBytesDone || 0) * 100 / f.size));
+                    return `verifying ${f.relPath} · ${pct}%${more}`;
+                }
                 return `verifying ${f.relPath}${more}`;
             }
             const pct = (f.size && f.bytesDone)

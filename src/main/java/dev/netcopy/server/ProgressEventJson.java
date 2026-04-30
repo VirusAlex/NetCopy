@@ -76,6 +76,7 @@ public final class ProgressEventJson {
                         fn.put("bytesDone", fs.bytesDone());
                         fn.put("size", fs.size());
                         fn.put("state", fs.state());
+                        fn.put("verifyBytesDone", fs.verifyBytesDone());
                     }
                 }
             }

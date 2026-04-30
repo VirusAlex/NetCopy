@@ -43,9 +43,11 @@ document.addEventListener('alpine:init', () => {
         // Detail dialog: id of the transfer whose card the user clicked, or null
         // when no dialog is open. Reactive so the modal appears/disappears.
         selectedTransferId: null,
-        // Host-level metrics snapshots from /api/metrics on each side. Only populated
-        // while the detail dialog is open (a 2 s polling loop drives them). Cleared on
-        // closeDetail to avoid memory bloat. Shape: { host: {...}, serve: {...} } or null.
+        // Performance modal (separate from the detail dialog so it doesn't crowd the
+        // per-file table). When showPerformance is true a 2 s polling loop refreshes
+        // localMetrics + peerMetrics from /api/metrics on each side. Closing the detail
+        // dialog also closes this modal — the perf data is always "for this transfer".
+        showPerformance: false,
         localMetrics: null,
         peerMetrics: null,
         metricsPollTimer: null,
@@ -460,7 +462,8 @@ document.addEventListener('alpine:init', () => {
         // ---- detail dialog ---------------------------------------------
         async openDetail(id) {
             this.selectedTransferId = id;
-            this._startMetricsPoll();
+            // Detail dialog itself doesn't need /api/metrics polling — that lives in
+            // the separate Performance modal. We only fetch the per-file snapshot once.
             const t = this.transfers.find(x => x.id === id);
             if (!t) return;
             // Fetch the full TransferStatus once: backend returns the full per-file
@@ -498,6 +501,19 @@ document.addEventListener('alpine:init', () => {
         },
         closeDetail() {
             this.selectedTransferId = null;
+            // Closing the detail dialog also closes the perf modal (and stops its polling)
+            // because the perf modal is always rendered for the selected transfer.
+            this.closePerformance();
+        },
+
+        // ---- performance modal ------------------------------------------
+        openPerformance() {
+            if (!this.selectedTransferId) return; // no transfer selected → nothing to show
+            this.showPerformance = true;
+            this._startMetricsPoll();
+        },
+        closePerformance() {
+            this.showPerformance = false;
             this._stopMetricsPoll();
         },
 
@@ -509,7 +525,8 @@ document.addEventListener('alpine:init', () => {
         _startMetricsPoll() {
             this._stopMetricsPoll();
             const tick = async () => {
-                if (!this.selectedTransferId) return;  // dialog closed, bail
+                // Bail if the perf modal closed (or the whole detail dialog).
+                if (!this.showPerformance || !this.selectedTransferId) return;
                 const probes = [];
                 if (this.localToken && this.localOk) {
                     probes.push(this.apiLocal('/api/metrics')
@@ -522,7 +539,7 @@ document.addEventListener('alpine:init', () => {
                         .catch(() => {}));
                 }
                 await Promise.all(probes);
-                if (this.selectedTransferId) {
+                if (this.showPerformance && this.selectedTransferId) {
                     this.metricsPollTimer = setTimeout(tick, 2000);
                 }
             };

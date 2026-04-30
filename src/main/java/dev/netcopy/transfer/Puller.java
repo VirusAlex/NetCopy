@@ -521,9 +521,15 @@ final class Puller {
             // Verifying phase: stream-hash the partial. Channels must be closed first or
             // FileFinalizer will trip on Windows atomic rename.
             markFile(entry, "verifying", entry.size(), null);
+            updateVerifyBytesDone(entry, 0L);
             sidecarStore.close(sidecar);
 
-            byte[] computedHash = hashFile(sidecar.partial());
+            // Tee the hashing loop's progress through the same fileProgress map the live ticker
+            // reads, so currentFiles[].verifyBytesDone climbs from 0 → size while we hash.
+            // Multi-GiB files' SHA-256 pass takes 80–160 s on HDD — without this the UI sits
+            // at "verifying X" for that whole time looking like a hang.
+            byte[] computedHash = hashFile(sidecar.partial(),
+                bytesHashed -> updateVerifyBytesDone(entry, bytesHashed));
 
             // Conflict resolution: pick the actual on-disk path (may differ from targetAbs for RENAME).
             Path actualTarget = targetAbs;
@@ -543,8 +549,27 @@ final class Puller {
                 job.id(), System.currentTimeMillis(),
                 entry.id(), entry.relPath(), entry.size(), fr.hashHex()));
         } catch (HashMismatchException hme) {
-            // Hash mismatch in finalize: leave sidecar/partial alone for a future retry.
-            log.warn("file {} finalize hash mismatch: {}", entry.relPath(), hme.toString());
+            // Full-file hash mismatch: at least one chunk on disk is bad even though its
+            // per-chunk verify passed at pull time. Wipe the whole bitmap so a future Resume
+            // re-pulls every chunk — without this the user gets stuck in a loop (Resume sees
+            // bitmap full → no chunks pull → re-verify → fail again).
+            //
+            // TODO(v0.2.5): persist per-chunk XXH3 in the sidecar, then on mismatch re-hash
+            // each chunk from disk against the persisted value and clear ONLY the failing
+            // bits. Pulling 1 TB to fix one bad chunk is wasteful.
+            log.warn("file {} finalize hash mismatch: {}; wiping bitmap so resume re-pulls all chunks",
+                     entry.relPath(), hme.toString());
+            try {
+                dev.netcopy.state.ChunkBitmap b = sidecar.bitmap();
+                int n = b.total();
+                for (int i = 0; i < n; i++) {
+                    b.clear(i);
+                }
+                b.flush();
+            } catch (RuntimeException bmEx) {
+                log.warn("failed to wipe bitmap after hash mismatch on {}: {}",
+                         entry.relPath(), bmEx.toString());
+            }
             try { sidecarStore.close(sidecar); } catch (RuntimeException ignored) { /* best-effort */ }
             throw hme;
         } catch (RuntimeException | IOException | InterruptedException ex) {
@@ -682,8 +707,9 @@ final class Puller {
             if ("done".equals(state) || "skipped".equals(state) || "failed".equals(state)) {
                 filesDoneTotal += 1;
             } else if ("downloading".equals(state) || "verifying".equals(state)) {
+                long verifyDone = (fp != null) ? fp.verifyBytesDone() : 0L;
                 active.add(new ProgressEvent.FileSnapshot(
-                    e.id(), e.relPath(), bytesDone, e.size(), state));
+                    e.id(), e.relPath(), bytesDone, e.size(), state, verifyDone));
             }
         }
         bus.publish(new ProgressEvent.TransferProgress(
@@ -753,7 +779,9 @@ final class Puller {
      * during finalize. {@link java.security.MessageDigest} is built into the JDK, has a true
      * streaming API, and is more than fast enough for a defense-in-depth check.
      */
-    private static byte[] hashFile(Path partial) throws IOException {
+    private static byte[] hashFile(Path partial,
+                                   java.util.function.LongConsumer onBytesHashed)
+        throws IOException {
         java.security.MessageDigest md;
         try {
             md = java.security.MessageDigest.getInstance("SHA-256");
@@ -761,6 +789,7 @@ final class Puller {
             // SHA-256 is mandated by every Java SE platform; this can't happen on a real JVM.
             throw new IllegalStateException("SHA-256 missing from JDK", e);
         }
+        long total = 0L;
         try (FileChannel ch = FileChannel.open(partial, StandardOpenOption.READ)) {
             ByteBuffer buf = ByteBuffer.allocate(256 * 1024);
             while (true) {
@@ -770,6 +799,10 @@ final class Puller {
                 if (n == 0) continue;
                 buf.flip();
                 md.update(buf);
+                total += n;
+                if (onBytesHashed != null) {
+                    try { onBytesHashed.accept(total); } catch (RuntimeException ignored) { /* swallow */ }
+                }
             }
         }
         return md.digest();
@@ -793,7 +826,23 @@ final class Puller {
         fileProgress.compute(e.id(), (k, prev) -> {
             String state = prev == null ? "downloading" : prev.state();
             String hash = prev == null ? null : prev.hashHex();
-            return new FileProgress(e.id(), e.relPath(), e.size(), bytesDone, state, hash);
+            long verify = prev == null ? 0L : prev.verifyBytesDone();
+            return new FileProgress(e.id(), e.relPath(), e.size(), bytesDone, state, hash, verify);
+        });
+    }
+
+    /** Updates the cumulative bytes hashed for the file's verify pass. Fed from the SHA-256
+     *  streaming loop in {@link #hashFile} so the UI's "verifying 47%" indicator climbs
+     *  smoothly instead of staying static for the duration of the full-file integrity check. */
+    private void updateVerifyBytesDone(Manifest.Entry e, long bytesHashed) {
+        fileProgress.compute(e.id(), (k, prev) -> {
+            if (prev == null) {
+                return new FileProgress(e.id(), e.relPath(), e.size(), e.size(),
+                                        "verifying", null, bytesHashed);
+            }
+            return new FileProgress(prev.fileId(), prev.relPath(), prev.size(),
+                                    prev.bytesDone(), prev.state(), prev.hashHex(),
+                                    bytesHashed);
         });
     }
 
@@ -910,7 +959,14 @@ final class Puller {
 
     /** Used by {@link TransferEngine} for {@code GET /api/transfers/{id}} status payloads. */
     record FileProgress(String fileId, String relPath, long size,
-                        long bytesDone, String state, String hashHex) {}
+                        long bytesDone, String state, String hashHex,
+                        long verifyBytesDone) {
+        // Six-arg backward-compat constructor — older call sites assume verifyBytesDone == 0.
+        FileProgress(String fileId, String relPath, long size,
+                     long bytesDone, String state, String hashHex) {
+            this(fileId, relPath, size, bytesDone, state, hashHex, 0L);
+        }
+    }
 
     private enum Outcome {
         COMPLETED, PAUSED, CANCELLED, FAILED

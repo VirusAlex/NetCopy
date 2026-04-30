@@ -137,8 +137,14 @@ public final class ThroughputMeter {
         if (startMillis < 0L) {
             return 0L;
         }
-        long now = clockMs.getAsLong();
-        long ms = now - startMillis;
+        // Use lastMillis (timestamp of most recent onBytes) rather than wall clock now, so
+        // avgBps reflects "rate during active byte flow" rather than "rate including idle
+        // periods". Without this, the post-pull verify phase (~80–160 s on multi-GiB files
+        // where no bytes arrive but the meter keeps ticking) makes avg drop visibly even
+        // though we already have the bytes. lastMillis ≥ startMillis once any bytes have
+        // been recorded; if none have, the early-return at the top covers us.
+        long t = (lastMillis > 0L) ? lastMillis : clockMs.getAsLong();
+        long ms = t - startMillis;
         return Math.max(ms, 0L);
     }
 

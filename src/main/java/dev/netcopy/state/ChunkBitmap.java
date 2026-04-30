@@ -65,6 +65,17 @@ public final class ChunkBitmap {
         bytes[idx >>> 3] |= (byte) (1 << (idx & 7));
     }
 
+    /**
+     * Clears bit {@code idx}. Used by the post-pull verify path: on full-file hash mismatch
+     * the puller wipes every bit so a subsequent Resume re-pulls all chunks. Idempotent;
+     * thread-safe. Does NOT flush — the caller is expected to {@link #flush()} once after
+     * a batch of mutations to avoid 1 fsync per cleared bit.
+     */
+    public synchronized void clear(int idx) {
+        checkIdx(idx);
+        bytes[idx >>> 3] &= (byte) ~(1 << (idx & 7));
+    }
+
     /** Returns whether bit {@code idx} is set. */
     public synchronized boolean get(int idx) {
         checkIdx(idx);
