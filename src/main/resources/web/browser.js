@@ -62,9 +62,11 @@ function dualBrowser() {
             // Wire panels to network helpers. Each panel uses a single
             // fetcher (apiLocal or apiPeer); the panel itself dispatches
             // between /api/browse (shared) and /api/browse-local
-            // (receive) based on the selected root's kind.
-            this.local.fetcher = (path) => Alpine.store('app').apiLocal(path);
-            this.peer.fetcher  = (path) => Alpine.store('app').apiPeer(path);
+            // (receive) based on the selected root's kind. The optional
+            // second arg lets POST endpoints (/api/browse/stats) reuse the
+            // same fetcher as a GET, just with options.
+            this.local.fetcher = (path, opts) => Alpine.store('app').apiLocal(path, opts);
+            this.peer.fetcher  = (path, opts) => Alpine.store('app').apiPeer(path, opts);
 
             // Refresh on credentials becoming valid.
             document.addEventListener('netcopy:local-ready', () => {
@@ -369,9 +371,14 @@ function makePanel(side) {
                     return a.name.localeCompare(b.name);
                 });
                 this.crumbs = this.path ? this.path.split('/').filter(Boolean) : [];
+                // v0.3.1+: capture root free-space so the panel header can show "Free: X / Y"
+                // without requiring the user to open the Performance modal.
+                this.rootFree = (data && data.rootFree) ? data.rootFree : null;
                 // Drop selection items that no longer exist in this view.
                 const visible = new Set(this.entries.map(e => this._key(e)));
                 this.selection = this.selection.filter(s => visible.has(this._keyByName(s.name, s.type)));
+                // Refresh selection-stats display after navigation (selection may have shrunk).
+                this.recomputeSelectionStats();
             } catch (e) {
                 this.error = e.message || String(e);
                 this.entries = [];
@@ -383,11 +390,98 @@ function makePanel(side) {
         _key(e)               { return e.type + ':' + e.name; },
         _keyByName(name, t)   { return t + ':' + name; },
 
+        // ---------- selection stats (v0.3.1+) -------------------------------
+        // Cached per-path aggregate { files, bytes }. Populated lazily on selection
+        // change via POST /api/browse/stats; key = (rootIdx + ':' + path + '/' + name).
+        // The cache survives breadcrumb navigation but is invalidated on root change
+        // (see onRootChange below) — different mountpoint, same name might mean a
+        // different file.
+        statsCache: {},
+        // Aggregate of currently-selected items, recomputed by recomputeSelectionStats.
+        selectedFiles: 0,
+        selectedBytes: 0,
+        // Free space on the filesystem hosting the current root, populated from
+        // /api/browse's rootFree field. null until first refresh completes.
+        rootFree: null,
+
+        async recomputeSelectionStats() {
+            if (!this.selection.length) {
+                this.selectedFiles = 0;
+                this.selectedBytes = 0;
+                return;
+            }
+            // Build the list of relative-to-current-path names. Match the selectedRelPaths
+            // contract — file names without the breadcrumb prefix.
+            const items = this.selection.map(s => ({
+                name: s.name,
+                type: s.type,
+                key:  this._cacheKey(s.name),
+            }));
+            const missing = items.filter(it => this.statsCache[it.key] === undefined);
+            if (missing.length > 0) {
+                // Fetch stats for the missing entries. The endpoint accepts a single
+                // batch so we don't fan out N requests per click.
+                try {
+                    const resp = await this._fetchStats(missing.map(it => it.name));
+                    if (resp && Array.isArray(resp.perPath)) {
+                        for (const row of resp.perPath) {
+                            const key = this._cacheKey(row.path);
+                            // Files with a per-path "error" field are cached as zeros so
+                            // we don't keep asking on every click.
+                            this.statsCache[key] = {
+                                files: row.files || 0,
+                                bytes: row.bytes || 0,
+                            };
+                        }
+                    }
+                } catch (_) { /* swallow — display falls back to "selection counts" */ }
+            }
+            // Sum cached values.
+            let f = 0, b = 0;
+            for (const it of items) {
+                const c = this.statsCache[it.key];
+                if (c) { f += c.files; b += c.bytes; }
+                else if (it.type === 'file') {
+                    // File entry already has size from the directory listing — use it as a
+                    // fallback if the stats fetch missed it.
+                    const e = this.entries.find(x => x.type === 'file' && x.name === it.name);
+                    if (e && typeof e.size === 'number') { f += 1; b += e.size; }
+                }
+            }
+            this.selectedFiles = f;
+            this.selectedBytes = b;
+        },
+
+        _cacheKey(name) {
+            // Cache key includes root + breadcrumb so the same name in two different
+            // directories doesn't collide, and a change of root invalidates everything.
+            const r = (this.roots[this.rootIdx] || {});
+            return (r.kind || '?') + '#' + (r.idx ?? '?') + ':' + (this.path || '') + '/' + name;
+        },
+
+        async _fetchStats(paths) {
+            const r = (this.roots[this.rootIdx] || {});
+            if (!r.kind || r.idx == null) return null;
+            const body = {
+                rootIdx: r.idx,
+                kind: r.kind,
+                baseSubdir: this.path || '',
+                paths,
+            };
+            return this.fetcher('/api/browse/stats',
+                { method: 'POST', body: JSON.stringify(body) });
+        },
+
         // Called from the root <select> @change handler. Switching
         // roots resets path and selection (different mountpoint).
         onRootChange() {
             this.path = '';
             this.selection = [];
+            // Different mountpoint → previously-cached file/byte counts may not apply.
+            this.statsCache = {};
+            this.selectedFiles = 0;
+            this.selectedBytes = 0;
+            this.rootFree = null;
             this.refresh();
         },
 
@@ -437,6 +531,7 @@ function makePanel(side) {
             } else {
                 this.selection = this.selection.filter(s => !(s.name === e.name && s.type === e.type));
             }
+            this.recomputeSelectionStats();
         },
         toggleAll(checked) {
             if (checked) {
@@ -446,6 +541,7 @@ function makePanel(side) {
             } else {
                 this.selection = [];
             }
+            this.recomputeSelectionStats();
         },
         allSelected() {
             return this.entries.length > 0 && this.selection.length === this.entries.length;

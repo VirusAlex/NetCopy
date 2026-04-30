@@ -73,6 +73,7 @@ public final class BrowseRoutes {
         Objects.requireNonNull(resolver, "resolver");
         app.get("/api/browse", ctx -> handle(ctx, resolver, RootKind.SHARED));
         app.get("/api/browse-local", ctx -> handle(ctx, resolver, RootKind.RECEIVE));
+        app.post("/api/browse/stats", ctx -> handleStats(ctx, resolver));
     }
 
     private enum RootKind {SHARED, RECEIVE}
@@ -151,7 +152,151 @@ public final class BrowseRoutes {
         body.put("rootIdx", rootIdx);
         body.put("path", normalizedRelPath(root, resolved));
         body.put("entries", entries);
+        // Disk free for the filesystem hosting the root. Lets the UI show "Free: 5 TB / 7 TB"
+        // in the panel header without having to open the Performance modal — particularly
+        // useful in receive-root panels where the user is choosing a target.
+        Map<String, Object> rootFree = readRootFreeQuietly(root);
+        if (rootFree != null) body.put("rootFree", rootFree);
         ctx.json(body);
+    }
+
+    /**
+     * {@code POST /api/browse/stats} body:
+     * {@code {"rootIdx":0, "kind":"shared|receive", "baseSubdir":"...", "paths":["a","b/c"]}}.
+     * For each path, recursively walks the subtree (or just stats the file) and returns total
+     * regular-file count and byte sum. Used by the panel header to show
+     * "N selected · X files · Y total" — for selections that include directories the count
+     * differs from the visible-entry count.
+     *
+     * <p>Errors mirror {@code GET /api/browse}'s shape; a single bad path causes a 400 only
+     * if {@code rootIdx}/{@code kind}/{@code paths} themselves are malformed. Individual
+     * paths that don't exist or escape the root are reported per-path with {@code "error"}
+     * but don't fail the batch — the UI shows partial results gracefully.
+     */
+    private static void handleStats(Context ctx, PathResolver resolver) {
+        com.fasterxml.jackson.databind.JsonNode req;
+        try {
+            String raw = ctx.body();
+            if (raw == null || raw.isBlank()) {
+                badRequest(ctx, "empty request body");
+                return;
+            }
+            req = new com.fasterxml.jackson.databind.ObjectMapper().readTree(raw);
+        } catch (Exception ex) {
+            badRequest(ctx, "malformed JSON: " + ex.getMessage());
+            return;
+        }
+        com.fasterxml.jackson.databind.JsonNode rootIdxNode = req.get("rootIdx");
+        if (rootIdxNode == null || !rootIdxNode.canConvertToInt()) {
+            badRequest(ctx, "missing/invalid rootIdx");
+            return;
+        }
+        int rootIdx = rootIdxNode.asInt();
+        String kind = req.has("kind") ? req.get("kind").asText("shared") : "shared";
+        Path root;
+        try {
+            root = "receive".equals(kind)
+                ? resolver.receiveRoot(rootIdx)
+                : resolver.sharedRoot(rootIdx);
+        } catch (IndexOutOfBoundsException ex) {
+            badRequest(ctx, "root index out of range: " + rootIdx);
+            return;
+        }
+        String baseSubdir = req.has("baseSubdir") ? req.get("baseSubdir").asText("") : "";
+        Path effectiveRoot;
+        try {
+            effectiveRoot = (baseSubdir == null || baseSubdir.isEmpty())
+                ? root
+                : resolver.resolve(root, baseSubdir);
+        } catch (RuntimeException ex) {
+            badRequest(ctx, "bad baseSubdir: " + ex.getMessage());
+            return;
+        }
+        com.fasterxml.jackson.databind.JsonNode pathsNode = req.get("paths");
+        if (pathsNode == null || !pathsNode.isArray()) {
+            badRequest(ctx, "missing/invalid paths array");
+            return;
+        }
+
+        long totalFiles = 0L;
+        long totalBytes = 0L;
+        List<Map<String, Object>> perPath = new ArrayList<>();
+        for (com.fasterxml.jackson.databind.JsonNode pn : pathsNode) {
+            if (!pn.isTextual()) continue;
+            String userPath = pn.asText();
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("path", userPath);
+            try {
+                Path resolved = resolver.resolve(effectiveRoot, userPath);
+                long[] agg = aggregatePathStats(resolved);
+                row.put("files", agg[0]);
+                row.put("bytes", agg[1]);
+                totalFiles += agg[0];
+                totalBytes += agg[1];
+            } catch (SecurityException | IllegalArgumentException ex) {
+                row.put("error", "forbidden");
+            } catch (java.nio.file.NoSuchFileException ex) {
+                row.put("error", "not_found");
+            } catch (IOException ex) {
+                row.put("error", "io_error");
+            }
+            perPath.add(row);
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("totalFiles", totalFiles);
+        body.put("totalBytes", totalBytes);
+        body.put("perPath", perPath);
+        ctx.json(body);
+    }
+
+    /**
+     * Walks {@code path}: returns {@code [files, bytes]}. For a regular file: 1, size. For a
+     * directory: counts every regular file under it (recursively, NOFOLLOW_LINKS) and sums
+     * their sizes. Symlinks and other non-regular entries are skipped from the totals — they
+     * don't carry transferable bytes in our model.
+     */
+    private static long[] aggregatePathStats(Path path) throws IOException {
+        BasicFileAttributes attrs = Files.readAttributes(
+            path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (attrs.isRegularFile()) {
+            return new long[]{1L, attrs.size()};
+        }
+        if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+            return new long[]{0L, 0L};
+        }
+        long files = 0L;
+        long bytes = 0L;
+        try (java.util.stream.Stream<Path> walk = Files.walk(path, java.nio.file.FileVisitOption.FOLLOW_LINKS)) {
+            for (java.util.Iterator<Path> it = walk.iterator(); it.hasNext(); ) {
+                Path p = it.next();
+                BasicFileAttributes a;
+                try {
+                    a = Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                } catch (IOException ignored) {
+                    continue;
+                }
+                if (a.isRegularFile()) {
+                    files++;
+                    bytes += a.size();
+                }
+            }
+        }
+        return new long[]{files, bytes};
+    }
+
+    /** Best-effort {@code FileStore} stats for {@code root}. Returns {@code null} on
+     *  failure — callers omit the field. */
+    private static Map<String, Object> readRootFreeQuietly(Path root) {
+        try {
+            java.nio.file.FileStore fs = Files.getFileStore(root);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("usable", fs.getUsableSpace());
+            m.put("total", fs.getTotalSpace());
+            return m;
+        } catch (IOException ex) {
+            return null;
+        }
     }
 
     private static Map<String, Object> describeChild(Path child) {

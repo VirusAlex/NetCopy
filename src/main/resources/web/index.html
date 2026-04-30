@@ -130,7 +130,31 @@
             </div>
         </div>
         <div class="panel-footer">
-            <span class="hint" x-text="local.selection.length + ' selected'"></span>
+            <!--
+                Selection summary (v0.3.1+): "N selected · X files · Y total". Files counts
+                recursive content of selected directories (fetched on demand from
+                /api/browse/stats) so the user knows how much they're about to transfer
+                before clicking Copy. Disk-free for the current root is shown to the right
+                as "Free: 5 TB / 7 TB" — particularly useful in receive-root panels.
+            -->
+            <span class="hint">
+                <span x-text="local.selection.length + ' selected'"></span>
+                <template x-if="local.selection.length > 0">
+                    <span>
+                        ·
+                        <span x-text="local.selectedFiles + ' files'"></span>
+                        ·
+                        <strong x-text="formatBytes(local.selectedBytes)"></strong>
+                    </span>
+                </template>
+            </span>
+            <span class="panel-footer-spacer" style="flex:1"></span>
+            <span class="hint" x-show="local.rootFree">
+                free:
+                <strong x-text="local.rootFree ? formatBytes(local.rootFree.usable) : ''"></strong>
+                /
+                <span x-text="local.rootFree ? formatBytes(local.rootFree.total) : ''"></span>
+            </span>
         </div>
     </section>
 
@@ -209,7 +233,25 @@
             </div>
         </div>
         <div class="panel-footer">
-            <span class="hint" x-text="peer.selection.length + ' selected'"></span>
+            <!-- Mirrors the local panel — see its footer for the rationale. -->
+            <span class="hint">
+                <span x-text="peer.selection.length + ' selected'"></span>
+                <template x-if="peer.selection.length > 0">
+                    <span>
+                        ·
+                        <span x-text="peer.selectedFiles + ' files'"></span>
+                        ·
+                        <strong x-text="formatBytes(peer.selectedBytes)"></strong>
+                    </span>
+                </template>
+            </span>
+            <span class="panel-footer-spacer" style="flex:1"></span>
+            <span class="hint" x-show="peer.rootFree">
+                free:
+                <strong x-text="peer.rootFree ? formatBytes(peer.rootFree.usable) : ''"></strong>
+                /
+                <span x-text="peer.rootFree ? formatBytes(peer.rootFree.total) : ''"></span>
+            </span>
         </div>
     </section>
 

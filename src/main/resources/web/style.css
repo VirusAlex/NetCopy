@@ -245,7 +245,12 @@ body {
     color: var(--fg-dim);
     font-family: var(--font-mono);
     font-size: 11px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
 }
+.panel-footer strong { color: var(--fg); font-weight: 600; }
 .hint { color: var(--fg-dim); }
 
 /* ---------- Divider with copy buttons --------------------------------- */
