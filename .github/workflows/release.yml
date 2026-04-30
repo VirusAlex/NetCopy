@@ -1,0 +1,143 @@
+name: Release
+
+# Two trigger paths in one workflow:
+#
+# - push of a v<semver> tag  -> stable Release on github.com/.../releases
+#                                + ghcr.io/<owner>/netcopy:<version>
+#                                + ghcr.io/<owner>/netcopy:latest
+# - push to main              -> rolling "Main snapshot" Release (tag is the
+#                                synthetic ref "main-snapshot", recreated
+#                                each run) + ghcr.io/<owner>/netcopy:main
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write    # create/update Releases
+  packages: write    # push to ghcr.io
+
+jobs:
+  release:
+    name: build & publish
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the auto-generated release notes can diff against
+          # the previous tag.
+          fetch-depth: 0
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Resolve version + release kind
+        id: ver
+        run: |
+          REPO_LC="${GITHUB_REPOSITORY,,}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            KIND="tag"
+            REL_TAG="${TAG}"
+            REL_NAME="NetCopy ${VERSION}"
+            DOCKER_TAGS="ghcr.io/${REPO_LC}:${VERSION},ghcr.io/${REPO_LC}:latest"
+          else
+            VERSION="0.0.0-main-${GITHUB_SHA:0:7}"
+            KIND="snapshot"
+            REL_TAG="main-snapshot"
+            REL_NAME="Main snapshot"
+            DOCKER_TAGS="ghcr.io/${REPO_LC}:main"
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "kind=${KIND}"
+            echo "rel_tag=${REL_TAG}"
+            echo "rel_name=${REL_NAME}"
+            echo "docker_tags=${DOCKER_TAGS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing ${KIND} as ${VERSION}; docker tags: ${DOCKER_TAGS}"
+
+      - name: Pin pom.xml version
+        run: |
+          ./mvnw -B -ntp versions:set \
+            -DnewVersion='${{ steps.ver.outputs.version }}' \
+            -DgenerateBackupPoms=false
+
+      - name: Build & test
+        run: ./mvnw -B -ntp verify
+
+      - name: Stage release jar with versioned filename
+        id: stage
+        run: |
+          mkdir -p release
+          cp target/netcopy.jar "release/netcopy-${{ steps.ver.outputs.version }}.jar"
+          echo "asset=release/netcopy-${{ steps.ver.outputs.version }}.jar" >> "$GITHUB_OUTPUT"
+          ls -la release
+
+      # ---- Docker image -----------------------------------------------------
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ${{ steps.ver.outputs.docker_tags }}
+          build-args: |
+            JAR_FILE=release/netcopy-${{ steps.ver.outputs.version }}.jar
+            VERSION=${{ steps.ver.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+            org.opencontainers.image.licenses=NOASSERTION
+
+      # ---- GitHub Release ---------------------------------------------------
+
+      - name: Delete previous snapshot release (if any)
+        if: ${{ steps.ver.outputs.kind == 'snapshot' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # softprops/action-gh-release won't replace an existing release's
+          # assets, so for the rolling main-snapshot we nuke the previous
+          # release+tag first. Tagged stable releases never hit this path.
+          gh release delete main-snapshot --yes --cleanup-tag 2>/dev/null || true
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.rel_tag }}
+          name: ${{ steps.ver.outputs.rel_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: ${{ steps.ver.outputs.kind == 'tag' }}
+          body: |
+            ${{ steps.ver.outputs.kind == 'snapshot' && format('Rolling pre-release built from {0}.
+
+            Container image (auto-updated):
+
+            ```
+            docker pull ghcr.io/{1}:main
+            ```
+
+            Or grab the jar directly below.', github.sha, github.repository) || '' }}
+          fail_on_unmatched_files: true
+          files: ${{ steps.stage.outputs.asset }}
+          prerelease: ${{ steps.ver.outputs.kind == 'snapshot' || startsWith(steps.ver.outputs.version, '0.') }}
+          make_latest: ${{ steps.ver.outputs.kind == 'tag' && !startsWith(steps.ver.outputs.version, '0.') }}

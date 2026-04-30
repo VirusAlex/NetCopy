@@ -25,12 +25,8 @@ jobs:
 
       - name: Build & test
         run: ./mvnw -B -ntp verify
-
-      - name: Upload netcopy.jar
-        if: success() && github.event_name == 'push'
-        uses: actions/upload-artifact@v4
-        with:
-          name: netcopy-jar
-          path: target/netcopy.jar
-          retention-days: 90
-          if-no-files-found: error
+      # The jar is published from .github/workflows/release.yml — see that
+      # workflow for both tagged releases (vX.Y.Z -> stable Release) and the
+      # rolling main snapshot Release. Workflow Artifacts are intentionally
+      # not produced here because GitHub forces them into a .zip, which makes
+      # downloading the jar a two-step extract dance for no reason.
