@@ -1,4 +1,10 @@
-/* NetCopy - root Alpine store, fetch wrappers, WebSocket lifecycle, formatters. */
+/* NetCopy - root Alpine store, fetch wrappers, WebSocket lifecycle, formatters.
+ *
+ * Architecture (v0.2.0+): the UI is driven entirely by WS events. Each side (local
+ * + peer when connected) gets a wildcard Subscribe and pushes ALL events for ALL
+ * transfers it owns. On (re)connect the UI does ONE GET /api/transfers per side
+ * to bootstrap state — there's no periodic polling.
+ */
 
 document.addEventListener('alpine:init', () => {
     Alpine.store('app', {
@@ -18,7 +24,7 @@ document.addEventListener('alpine:init', () => {
         peerHostname: null,
 
         // ---- transfers + ws ---------------------------------------------
-        transfers: [],          // [{ id, state, protocol, bytesDone, totalBytes, ... }]
+        transfers: [],          // [{ id, host, state, protocol, bytesDone, totalBytes, ... }]
         ws: null,
         wsConnected: false,
         wsReconnectTimer: null,
@@ -34,6 +40,10 @@ document.addEventListener('alpine:init', () => {
         peerWsReconnectAttempts: 0,
         drawerOpen: true,
 
+        // Detail dialog: id of the transfer whose card the user clicked, or null
+        // when no dialog is open. Reactive so the modal appears/disappears.
+        selectedTransferId: null,
+
         // ---- init -------------------------------------------------------
         init() {
             // Restore from localStorage where reasonable. Tokens are
@@ -42,7 +52,6 @@ document.addEventListener('alpine:init', () => {
             if (url) this.peerUrl = url;
 
             this.hostname = window.location.hostname || 'localhost';
-            this.refreshLoop();
         },
 
         // ---- token management -------------------------------------------
@@ -141,6 +150,10 @@ document.addEventListener('alpine:init', () => {
         },
 
         // ---- WebSocket --------------------------------------------------
+        // Local + peer WS each open one wildcard subscription, which makes
+        // every event for every transfer flow without per-transfer Subscribe
+        // chatter. handleWsMessage is told which side an event came from so
+        // newly-discovered transfers get tagged with the right host.
         openWs() {
             if (!this.localToken) return;
             this.closeWs();
@@ -156,9 +169,14 @@ document.addEventListener('alpine:init', () => {
             this.ws.onopen = () => {
                 this.wsConnected = true;
                 this.wsReconnectAttempts = 0;
-                // Subscribe to all currently-known transfers (they may have
-                // been resumed from disk).
-                this.transfers.forEach(t => this.wsSubscribe(t.id));
+                // Wildcard subscribe: receive every event for every transfer this
+                // side owns, including TransferRegistered / TransferDismissed for
+                // discovery (no polling needed).
+                this.ws.send(JSON.stringify({ type: 'Subscribe' }));
+                // One-shot snapshot covers events we missed while disconnected
+                // and seeds the store on first connect. apiLocal returns the
+                // full TransferStatus list with per-file details.
+                this._bootstrapSnapshot('local').catch(() => {});
             };
             this.ws.onclose = () => {
                 this.wsConnected = false;
@@ -168,7 +186,7 @@ document.addEventListener('alpine:init', () => {
                 // close handler will run after this.
                 this.wsConnected = false;
             };
-            this.ws.onmessage = (ev) => this.handleWsMessage(ev.data);
+            this.ws.onmessage = (ev) => this.handleWsMessage(ev.data, 'local');
         },
 
         closeWs() {
@@ -196,19 +214,6 @@ document.addEventListener('alpine:init', () => {
             }, delay);
         },
 
-        wsSubscribe(transferId) {
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                this.ws.send(JSON.stringify({ type: 'Subscribe', transferId }));
-            }
-            // Always also subscribe on the peer's WS — each side only knows
-            // about its own transfers, so duplicate subscribes are harmless
-            // (the side that doesn't own the id will simply never publish
-            // any events for it).
-            if (this.peerWs && this.peerWs.readyState === WebSocket.OPEN) {
-                this.peerWs.send(JSON.stringify({ type: 'Subscribe', transferId }));
-            }
-        },
-
         // ---- peer WebSocket --------------------------------------------
         openPeerWs() {
             if (!this.peerToken) return;
@@ -233,11 +238,8 @@ document.addEventListener('alpine:init', () => {
             this.peerWs.onopen = () => {
                 this.peerWsConnected = true;
                 this.peerWsReconnectAttempts = 0;
-                this.transfers.forEach(t => {
-                    if (this.peerWs && this.peerWs.readyState === WebSocket.OPEN) {
-                        this.peerWs.send(JSON.stringify({ type: 'Subscribe', transferId: t.id }));
-                    }
-                });
+                this.peerWs.send(JSON.stringify({ type: 'Subscribe' }));
+                this._bootstrapSnapshot('peer').catch(() => {});
             };
             this.peerWs.onclose = () => {
                 this.peerWsConnected = false;
@@ -246,7 +248,7 @@ document.addEventListener('alpine:init', () => {
             this.peerWs.onerror = () => {
                 this.peerWsConnected = false;
             };
-            this.peerWs.onmessage = (ev) => this.handleWsMessage(ev.data);
+            this.peerWs.onmessage = (ev) => this.handleWsMessage(ev.data, 'peer');
         },
 
         closePeerWs() {
@@ -273,13 +275,48 @@ document.addEventListener('alpine:init', () => {
             }, delay);
         },
 
-        handleWsMessage(raw) {
+        // ---- snapshot bootstrap (replaces the old 5 s poller) ----------
+        // Pulls /api/transfers from the given side once and merges the results.
+        // Triggered on every (re)connect of the matching WS so we recover from
+        // missed events without periodic polling. Idempotent: re-running it
+        // just refreshes fields with the latest server state.
+        async _bootstrapSnapshot(host) {
+            try {
+                const list = (host === 'peer')
+                    ? await this.apiPeer('/api/transfers')
+                    : await this.apiLocal('/api/transfers');
+                if (Array.isArray(list)) this.mergeServerTransfers(list, host);
+            } catch (_) { /* swallow — WS will deliver events as state changes */ }
+        },
+
+        // ---- WS event dispatch -----------------------------------------
+        handleWsMessage(raw, host) {
             let evt;
             try { evt = JSON.parse(raw); } catch (_) { return; }
             if (!evt || !evt.type) return;
+
+            // TransferDismissed must be handled before findOrCreateTransfer because
+            // we WANT it to disappear, not get re-created.
+            if (evt.type === 'TransferDismissed') {
+                this.transfers = this.transfers.filter(x => x.id !== evt.transferId);
+                if (this.selectedTransferId === evt.transferId) {
+                    this.selectedTransferId = null;
+                }
+                return;
+            }
+
             const id = evt.transferId;
             const t = this.findOrCreateTransfer(id);
+            if (host && !t.host) t.host = host;
             switch (evt.type) {
+                case 'TransferRegistered':
+                    if (host) t.host = host;
+                    if (evt.state) t.state = String(evt.state).toLowerCase();
+                    if (evt.protocol) t.protocol = String(evt.protocol).toLowerCase();
+                    if (evt.peerUrl) t.peerUrl = evt.peerUrl;
+                    if (evt.totalBytes != null) t.totalBytes = evt.totalBytes;
+                    if (evt.totalFiles != null) t.totalFiles = evt.totalFiles;
+                    break;
                 case 'ManifestReady':
                     t.totalBytes = evt.totalBytes;
                     t.totalFiles = evt.totalFiles;
@@ -305,9 +342,23 @@ document.addEventListener('alpine:init', () => {
                     break;
                 case 'FileCompleted':
                     t.filesDone = (t.filesDone || 0) + 1;
+                    // Update the per-file row in t.files (used by the detail
+                    // dialog) so a finished file flips to state=done with hash.
+                    if (t.files && evt.fileId) {
+                        const f = t.files.find(x => x.id === evt.fileId);
+                        if (f) {
+                            f.state = 'done';
+                            f.bytesDone = f.size;
+                            if (evt.hashHex) f.hashHex = evt.hashHex;
+                        }
+                    }
                     break;
                 case 'FileSkipped':
                     t.filesDone = (t.filesDone || 0) + 1;
+                    if (t.files && evt.fileId) {
+                        const f = t.files.find(x => x.id === evt.fileId);
+                        if (f) f.state = 'skipped';
+                    }
                     break;
                 case 'TransferPaused':
                     t.state = 'paused';
@@ -336,9 +387,8 @@ document.addEventListener('alpine:init', () => {
                 protocol: 'http',
                 // 'local' or 'peer' — which side owns this transfer's puller
                 // (and so should receive pause/resume/cancel REST calls).
-                // null means "not known yet"; the next mergeServerTransfers
-                // tick will tag it once the owning side's poll list returns
-                // this id.
+                // null means "not known yet"; the next WS event or snapshot
+                // will tag it once the owning side claims it.
                 host: null,
                 bytesDone: 0,
                 totalBytes: 0,
@@ -347,12 +397,15 @@ document.addEventListener('alpine:init', () => {
                 currentThroughputBps: 0,
                 avgThroughputBps: 0,
                 currentFiles: [],
+                // Per-file table for the detail dialog. Populated lazily by
+                // openDetail() via GET /api/transfers/{id}; WS events keep it
+                // in sync once loaded.
+                files: null,
                 createdAt: Date.now(),
                 totalDurationMs: null,
                 failureReason: null,
             };
             this.transfers.push(t);
-            this.wsSubscribe(id);
             return t;
         },
 
@@ -365,6 +418,10 @@ document.addEventListener('alpine:init', () => {
             return this.transfers.filter(t =>
                 t.state === 'completed' || t.state === 'failed' || t.state === 'cancelled');
         },
+        selectedTransfer() {
+            if (!this.selectedTransferId) return null;
+            return this.transfers.find(x => x.id === this.selectedTransferId) || null;
+        },
 
         async clearCompleted() {
             const terminals = this.transfers.filter(t =>
@@ -375,12 +432,11 @@ document.addEventListener('alpine:init', () => {
         },
         async dismiss(id) {
             const t = this.transfers.find(x => x.id === id);
-            // Optimistic removal so the card disappears immediately. The poll loop would
-            // re-add it within 5 s if the backend still has the job json on disk, so we
-            // also fire DELETE /api/transfers/{id} on the owning host. That endpoint
-            // refuses non-terminal jobs (409) — for those we silently keep the card off
-            // the UI for this session but accept that a refresh will bring it back.
+            // Optimistic removal so the card disappears immediately. The owning
+            // host's TransferDismissed event will fire shortly and confirm —
+            // either side that listens via wildcard will see it.
             this.transfers = this.transfers.filter(x => x.id !== id);
+            if (this.selectedTransferId === id) this.selectedTransferId = null;
             if (t) {
                 try { await this._deleteRemote(t); } catch (_) { /* already optimistically removed */ }
             }
@@ -395,50 +451,55 @@ document.addEventListener('alpine:init', () => {
                 : this.apiLocal(path, { method: 'DELETE' });
         },
 
-        // ---- periodic poller -------------------------------------------
-        // The WS feed is the primary source, but we poll /api/transfers
-        // every 5s as a safety net (e.g. a transfer was started by another
-        // browser tab, or we missed events while disconnected).
-        // Polls BOTH local and peer so the UI is symmetric: a transfer
-        // whose puller lives on the peer (because the user pushed FROM
-        // here) shows up the same way as a local-pulled one.
-        async refreshLoop() {
-            const tick = async () => {
-                if (this.localToken && this.localOk) {
-                    try {
-                        const list = await this.apiLocal('/api/transfers');
-                        if (Array.isArray(list)) this.mergeServerTransfers(list, 'local');
-                    } catch (_) { /* ignore */ }
+        // ---- detail dialog ---------------------------------------------
+        async openDetail(id) {
+            this.selectedTransferId = id;
+            const t = this.transfers.find(x => x.id === id);
+            if (!t) return;
+            // Fetch the full TransferStatus once: backend returns the full per-file
+            // table, which the WS TransferProgress events don't (they only carry
+            // currentFiles, the actively-downloading subset). After this, WS events
+            // keep individual files in sync via FileCompleted / FileSkipped handlers
+            // above and TransferProgress for the totals.
+            try {
+                const path = `/api/transfers/${encodeURIComponent(id)}`;
+                const status = (t.host === 'peer')
+                    ? await this.apiPeer(path)
+                    : await this.apiLocal(path);
+                if (status && Array.isArray(status.files)) {
+                    t.files = status.files.map(f => ({
+                        id: f.id,
+                        relPath: f.relPath,
+                        size: f.size,
+                        bytesDone: f.bytesDone,
+                        state: f.state,
+                        hashHex: f.hashHex,
+                    }));
                 }
-                if (this.peerToken && this.peerOk) {
-                    try {
-                        const list = await this.apiPeer('/api/transfers');
-                        if (Array.isArray(list)) this.mergeServerTransfers(list, 'peer');
-                    } catch (_) { /* ignore */ }
+                // Also refresh totals in case we missed events while disconnected.
+                if (status) {
+                    if (status.bytesDone != null && status.bytesDone >= (t.bytesDone || 0)) {
+                        t.bytesDone = status.bytesDone;
+                    }
+                    if (status.totalBytes != null) t.totalBytes = status.totalBytes;
+                    if (status.filesDone != null && status.filesDone >= (t.filesDone || 0)) {
+                        t.filesDone = status.filesDone;
+                    }
+                    if (status.totalFiles != null) t.totalFiles = status.totalFiles;
                 }
-                setTimeout(tick, 5000);
-            };
-            tick();
+            } catch (_) { /* swallow — WS keeps the dialog mostly fresh anyway */ }
+        },
+        closeDetail() {
+            this.selectedTransferId = null;
         },
 
         mergeServerTransfers(list, host) {
             for (const s of list) {
                 const t = this.findOrCreateTransfer(s.id);
-                // Tag the transfer with the host that owns it so pause /
-                // resume / cancel know which API to call. The owner is the
-                // node whose puller is running this job; the other side
-                // never sees this id in its /api/transfers list.
                 if (host) t.host = host;
-                // Don't clobber WS-driven progress with stale data: only
-                // adopt fields where the server's snapshot is newer or we
-                // have nothing yet.
-                // Lowercase the wire values defensively — older server
-                // builds emitted enum-name casing ("RUNNING"/"TCP") which
-                // the activeTransfers() filter ('running'/'tcp') silently
-                // rejected, leaving every transfer stuck displayed as
-                // "planned". @JsonValue on the enum fixes this server-side
-                // for v0.1.6+; the lowercase here keeps mixed-version
-                // setups sane during a rolling upgrade.
+                // Don't clobber WS-driven progress with stale data: only adopt
+                // monotonic-or-newer fields. Lowercase the wire enums defensively
+                // (older server builds emitted UPPERCASE).
                 if (s.state)    t.state    = String(s.state).toLowerCase();
                 if (s.protocol) t.protocol = String(s.protocol).toLowerCase();
                 t.totalBytes = s.totalBytes ?? t.totalBytes;
@@ -453,6 +514,17 @@ document.addEventListener('alpine:init', () => {
                 if (s.currentThroughputBps != null) t.currentThroughputBps = s.currentThroughputBps;
                 if (s.totalDurationMs != null) t.totalDurationMs = s.totalDurationMs;
                 if (s.peerUrl) t.peerUrl = s.peerUrl;
+                // Keep the per-file table in sync if the dialog already loaded it.
+                if (Array.isArray(s.files) && t.files) {
+                    t.files = s.files.map(f => ({
+                        id: f.id,
+                        relPath: f.relPath,
+                        size: f.size,
+                        bytesDone: f.bytesDone,
+                        state: f.state,
+                        hashHex: f.hashHex,
+                    }));
+                }
             }
         },
     });

@@ -75,6 +75,7 @@ public final class ProgressEventJson {
                         fn.put("relPath", fs.relPath());
                         fn.put("bytesDone", fs.bytesDone());
                         fn.put("size", fs.size());
+                        fn.put("state", fs.state());
                     }
                 }
             }
@@ -112,6 +113,17 @@ public final class ProgressEventJson {
                 root.put("reason", f.reason());
                 root.put("detail", f.detail());
             }
+            case ProgressEvent.TransferRegistered r -> {
+                writeHeader(root, "TransferRegistered", r.transferId(), r.timestamp());
+                root.put("state", r.state());
+                root.put("protocol", r.protocol());
+                root.put("peerUrl", r.peerUrl());
+                root.put("totalBytes", r.totalBytes());
+                root.put("totalFiles", r.totalFiles());
+            }
+            case ProgressEvent.TransferDismissed d -> {
+                writeHeader(root, "TransferDismissed", d.transferId(), d.timestamp());
+            }
         }
 
         try {
@@ -135,11 +147,16 @@ public final class ProgressEventJson {
     /** Marker for the three commands a WebSocket client may send. */
     public sealed interface ClientCommand permits Subscribe, Unsubscribe, UnsubscribeAll {}
 
-    /** {@code {"type":"Subscribe","transferId":"..."}} */
+    /**
+     * {@code {"type":"Subscribe","transferId":"..."}} or {@code {"type":"Subscribe"}} for a
+     * wildcard subscription that receives every event for every transfer. The wildcard form
+     * is what the UI uses to avoid polling: connect once, get every transfer's lifecycle
+     * (including newly-registered ones via {@code TransferRegistered}).
+     *
+     * <p>{@link #transferId()} is {@code null} for wildcard subscriptions.
+     */
     public record Subscribe(String transferId) implements ClientCommand {
-        public Subscribe {
-            Objects.requireNonNull(transferId, "transferId");
-        }
+        // No requireNonNull — null means wildcard.
     }
 
     /** {@code {"type":"Unsubscribe","transferId":"..."}} */
@@ -176,11 +193,31 @@ public final class ProgressEventJson {
         }
         String type = typeNode.asText();
         return switch (type) {
-            case "Subscribe" -> new Subscribe(requireString(root, "transferId"));
+            case "Subscribe" -> new Subscribe(parseSubscribeTransferId(root));
             case "Unsubscribe" -> new Unsubscribe(requireString(root, "transferId"));
             case "UnsubscribeAll" -> new UnsubscribeAll();
             default -> throw new IllegalArgumentException("unknown command type: " + type);
         };
+    }
+
+    /**
+     * Subscribe accepts either a real {@code transferId} (subscribe to one transfer) or no
+     * {@code transferId} field at all / the literal {@code "*"} (wildcard — subscribe to
+     * every transfer). Returns {@code null} for the wildcard form.
+     */
+    private static String parseSubscribeTransferId(JsonNode root) {
+        JsonNode n = root.get("transferId");
+        if (n == null || n.isNull()) {
+            return null;
+        }
+        if (!n.isTextual()) {
+            throw new IllegalArgumentException("\"transferId\" must be a string when present");
+        }
+        String s = n.asText();
+        if (s.isEmpty() || "*".equals(s)) {
+            return null;
+        }
+        return s;
     }
 
     private static String requireString(JsonNode root, String field) {

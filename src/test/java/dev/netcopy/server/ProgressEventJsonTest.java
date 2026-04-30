@@ -9,6 +9,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -53,8 +54,8 @@ class ProgressEventJsonTest {
             1, 3,
             102_400_000L, 95_000_000L,
             List.of(
-                new ProgressEvent.FileSnapshot("f7", "movies/big.mkv", 1234L, 5_368_709_120L),
-                new ProgressEvent.FileSnapshot("f8", "docs/x.txt", 50L, 100L)
+                new ProgressEvent.FileSnapshot("f7", "movies/big.mkv", 1234L, 5_368_709_120L, "downloading"),
+                new ProgressEvent.FileSnapshot("f8", "docs/x.txt", 50L, 100L, "verifying")
             ));
 
         JsonNode n = M.readTree(ProgressEventJson.toJson(ev));
@@ -77,6 +78,8 @@ class ProgressEventJsonTest {
         assertEquals("movies/big.mkv", f0.get("relPath").asText());
         assertEquals(1234L, f0.get("bytesDone").asLong());
         assertEquals(5_368_709_120L, f0.get("size").asLong());
+        assertEquals("downloading", f0.get("state").asText());
+        assertEquals("verifying", files.get(1).get("state").asText());
     }
 
     @Test
@@ -247,9 +250,16 @@ class ProgressEventJsonTest {
     }
 
     @Test
-    void parseRejectsSubscribeWithoutTransferId() {
-        assertThrows(IllegalArgumentException.class,
-            () -> ProgressEventJson.parseCommand("{\"type\":\"Subscribe\"}"));
+    void parseSubscribeWithoutTransferIdReturnsWildcard() {
+        // v0.2.0 broadened the wire protocol: a Subscribe with no transferId (or with the
+        // literal "*") means "every transfer" — drives the UI's all-WS architecture without
+        // per-id Subscribe chatter. Both omission and "*" decode to a Subscribe(null).
+        ProgressEventJson.ClientCommand wildcardOmitted =
+            ProgressEventJson.parseCommand("{\"type\":\"Subscribe\"}");
+        ProgressEventJson.ClientCommand wildcardStar =
+            ProgressEventJson.parseCommand("{\"type\":\"Subscribe\",\"transferId\":\"*\"}");
+        assertNull(((ProgressEventJson.Subscribe) wildcardOmitted).transferId());
+        assertNull(((ProgressEventJson.Subscribe) wildcardStar).transferId());
     }
 
     @Test

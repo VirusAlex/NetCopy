@@ -157,21 +157,26 @@ public final class ProgressWebSocket {
     // Command dispatch
     // ---------------------------------------------------------------------------------------------
 
+    /** Sentinel map key for the wildcard subscription (which has {@code transferId == null}).
+     *  ConcurrentHashMap forbids null keys, so we map the wildcard to this constant. */
+    private static final String WILDCARD_KEY = "*";
+
     private static void doSubscribe(WsContext ctx, ProgressBus bus, String transferId) {
         Map<String, AutoCloseable> subs = subsOf(ctx);
         if (subs == null) {
             // Session already closed.
             return;
         }
+        String key = (transferId == null) ? WILDCARD_KEY : transferId;
         // Idempotent: a second Subscribe for the same transferId is a no-op.
-        if (subs.containsKey(transferId)) {
+        if (subs.containsKey(key)) {
             return;
         }
         AutoCloseable subscription = bus.subscribe(transferId, ev -> deliver(ctx, ev));
-        AutoCloseable previous = subs.putIfAbsent(transferId, subscription);
+        AutoCloseable previous = subs.putIfAbsent(key, subscription);
         if (previous != null) {
             // Lost the race against another Subscribe — drop the duplicate subscription.
-            closeQuietly(subscription, ctx, transferId);
+            closeQuietly(subscription, ctx, key);
         }
     }
 

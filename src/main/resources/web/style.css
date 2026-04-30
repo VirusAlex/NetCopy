@@ -513,6 +513,68 @@ body {
     white-space: nowrap;
 }
 
+/* ---------- Detail dialog --------------------------------------------- */
+.modal.modal-detail { width: min(900px, 90vw); max-height: 80vh; display: flex; flex-direction: column; }
+.modal.modal-detail .modal-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+.detail-summary {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 16px;
+    margin-bottom: 12px;
+}
+.detail-summary > div { display: flex; flex-direction: column; min-width: 0; }
+.detail-summary > div.full { grid-column: 1 / -1; }
+.detail-summary .hint { font-size: 11px; text-transform: uppercase; opacity: 0.6; }
+.detail-summary strong { font-size: 13px; word-break: break-word; }
+.detail-summary .failure { color: var(--accent-bad, #e06464); }
+
+.detail-files-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin: 12px 0 6px 0;
+}
+.detail-files-head h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.detail-files {
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg);
+    max-height: 40vh;
+    overflow-y: auto;
+}
+.detail-file-row {
+    display: grid;
+    grid-template-columns: 84px 1fr 160px 50px;
+    gap: 8px;
+    padding: 4px 8px;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+}
+.detail-file-row:last-child { border-bottom: none; }
+.detail-file-row .file-state-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 8px;
+    font-size: 10px;
+    text-transform: uppercase;
+    background: var(--bg-3);
+    text-align: center;
+}
+.file-state-done .file-state-badge       { background: #2e6f3a; color: #cfe9d2; }
+.file-state-skipped .file-state-badge    { background: #3a4658; color: #b9c5d5; }
+.file-state-downloading .file-state-badge{ background: #2a4a78; color: #c3dbf7; }
+.file-state-verifying .file-state-badge  { background: #6e5a1a; color: #f1e3a8; }
+.file-state-failed .file-state-badge     { background: #6e2a2a; color: #f5c5c5; }
+.file-state-pending .file-state-badge    { background: var(--bg-3); color: var(--text-2, #aaa); }
+.detail-file-row .file-rel       { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail-file-row .file-size      { font-variant-numeric: tabular-nums; opacity: 0.85; }
+.detail-file-row .file-pct       { font-variant-numeric: tabular-nums; text-align: right; opacity: 0.75; }
+
 /* ---------- Scrollbars (subtle dark) ---------------------------------- */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: var(--bg); }

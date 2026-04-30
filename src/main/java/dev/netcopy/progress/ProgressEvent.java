@@ -23,7 +23,9 @@ public sealed interface ProgressEvent
             ProgressEvent.FileSkipped,
             ProgressEvent.TransferPaused,
             ProgressEvent.TransferCompleted,
-            ProgressEvent.TransferFailed {
+            ProgressEvent.TransferFailed,
+            ProgressEvent.TransferRegistered,
+            ProgressEvent.TransferDismissed {
 
     /** Identifier of the transfer this event belongs to. Never {@code null}. */
     String transferId();
@@ -112,11 +114,48 @@ public sealed interface ProgressEvent
         String detail
     ) implements ProgressEvent {}
 
-    /** Per-file slice included in {@link TransferProgress#currentFiles()}. */
+    /**
+     * Per-file slice included in {@link TransferProgress#currentFiles()}.
+     *
+     * <p>{@code state} is one of {@code downloading} / {@code verifying} / etc. from the
+     * puller's per-file machine. UI uses it to distinguish "still pulling bytes" from
+     * "post-pull integrity check" — the latter can sit at 100 % bytes for tens of seconds
+     * on multi-GiB files because SHA-256 streams the whole partial.
+     */
     record FileSnapshot(
         String fileId,
         String relPath,
         long bytesDone,
-        long size
+        long size,
+        String state
     ) {}
+
+    /**
+     * A new transfer has appeared on this side and the UI should populate a card for it
+     * without polling. Published from {@code TransferEngine.start} and on {@code resume}
+     * (so wildcard-subscribed clients connected after the initial start still see it).
+     *
+     * <p>Carries the minimum the UI needs to seed its card immediately: protocol, peer URL,
+     * lifecycle state, and the manifest totals. Subsequent {@link TransferProgress} events
+     * fill in the live numbers.
+     */
+    record TransferRegistered(
+        String transferId,
+        long timestamp,
+        String state,
+        String protocol,
+        String peerUrl,
+        long totalBytes,
+        int totalFiles
+    ) implements ProgressEvent {}
+
+    /**
+     * A transfer was permanently removed from the persistent store via
+     * {@code DELETE /api/transfers/{id}}. Wildcard-subscribed clients use this to drop the
+     * card from any open view, including a tab that didn't initiate the dismiss itself.
+     */
+    record TransferDismissed(
+        String transferId,
+        long timestamp
+    ) implements ProgressEvent {}
 }

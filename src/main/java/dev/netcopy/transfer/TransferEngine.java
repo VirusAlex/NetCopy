@@ -158,8 +158,31 @@ public final class TransferEngine implements AutoCloseable {
         jobStore.create(job);
         log.info("engine.start: created job {} (protocol={}, peerUrl={}, tcpPort={})",
                  id, req.protocol(), req.peerUrl(), req.peerTcpPort());
+
+        // Tell every wildcard-subscribed UI about the new transfer so they can populate the
+        // card without round-tripping a /api/transfers snapshot. Manifest totals are extracted
+        // best-effort from req.manifestJson() — failure here is informational only, the next
+        // TransferProgress event will fill in the numbers anyway.
+        long totalBytes = 0L;
+        int totalFiles = 0;
+        try {
+            Manifest m = mapper.readValue(req.manifestJson(), Manifest.class);
+            totalBytes = m.totalBytes();
+            totalFiles = m.totalFiles();
+        } catch (IOException ignored) { /* best-effort */ }
+        bus.publish(new dev.netcopy.progress.ProgressEvent.TransferRegistered(
+            id, now, "planned", protocolWireName(req.protocol()), req.peerUrl(),
+            totalBytes, totalFiles));
+
         launch(job, req.peerToken());
         return id;
+    }
+
+    private static String protocolWireName(JobState.BlobProtocol p) {
+        return switch (p) {
+            case HTTP -> "http";
+            case TCP -> "tcp";
+        };
     }
 
     /**
@@ -317,6 +340,10 @@ public final class TransferEngine implements AutoCloseable {
         // Drop the in-memory handle if the puller already exited but the slot is still around.
         handles.remove(jobId);
         jobStore.delete(jobId);
+        // Notify every wildcard-subscribed UI so the card disappears in tabs that didn't
+        // initiate the dismiss themselves.
+        bus.publish(new dev.netcopy.progress.ProgressEvent.TransferDismissed(
+            jobId, System.currentTimeMillis()));
         return true;
     }
 

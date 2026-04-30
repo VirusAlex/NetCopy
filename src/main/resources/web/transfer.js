@@ -57,9 +57,24 @@ function transferDrawer() {
             const f = t.currentFiles[0];
             const more = t.currentFiles.length > 1
                 ? ` (+${t.currentFiles.length - 1} more)` : '';
+            // Distinguish "downloading" from "verifying" because the latter can
+            // sit at 100 % bytes for tens of seconds on multi-GiB files (SHA-256
+            // streams the whole partial), and a stale "X 100%" label looks like
+            // the transfer hung. With state in FileSnapshot (v0.2.0+) we know.
+            if (f.state === 'verifying') {
+                return `verifying ${f.relPath}${more}`;
+            }
             const pct = (f.size && f.bytesDone)
                 ? ` ${Math.round(f.bytesDone * 100 / f.size)}%` : '';
             return `${f.relPath}${pct}${more}`;
+        },
+
+        // Convenience: any actively-downloading file is verifying when its
+        // state is 'verifying'. Used by the active-card template to swap the
+        // throughput line for a "verifying integrity..." indicator.
+        isVerifying(t) {
+            return Array.isArray(t.currentFiles)
+                && t.currentFiles.some(f => f.state === 'verifying');
         },
     };
 }
