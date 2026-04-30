@@ -219,7 +219,13 @@ function dualBrowser() {
                                                : window.location.origin,
                     sourcePeerToken: buildOnPeer ? store.peerToken : store.localToken,
                     sourcePeerTcpPort: sourceTcpPort,
-                    manifestId: manifest.manifestId,
+                    // Inline the full manifest object — the target host has
+                    // no copy of it. Sending only manifestId triggers the
+                    // backend's id-only fallback which builds an EMPTY
+                    // manifest with zero entries; the transfer then "starts"
+                    // and immediately has nothing to do, leaving the job
+                    // stuck visually-active forever.
+                    manifest: manifest,
                     protocol: m.protocol,
                     targetRootIdx: targetEntry.idx,
                     targetSubdir: m.targetSubdir,
