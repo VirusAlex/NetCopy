@@ -1,0 +1,60 @@
+# What `docker build` should NOT ship into the image's build context.
+# Without this every build pulls the entire worktree (multi-hundred MB once
+# .git, target/, .worktrees/, .idea/ etc. accumulate), which is slow and
+# (worse) can leak in-progress secrets or unfinished work into intermediate
+# image layers.
+
+# Build outputs
+target/
+release/
+
+# Git history (we COPY only the staged jar / entrypoint into the image)
+.git/
+.gitignore
+.gitattributes
+
+# Worktrees that the agent workflow uses for parallel tasks
+.worktrees/
+
+# IDE
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+
+# Maven wrapper bits we don't need at runtime
+.mvn/wrapper/maven-wrapper.jar
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+~$*
+
+# Test / dev state — never goes into a release image
+state-dir/
+**/*.netcopy/
+hs_err_pid*.log
+
+# Secrets, just in case
+*.token
+.env
+.env.local
+
+# Local agent / chat artefacts that occasionally end up at the repo root
+build.log
+verify_output.txt
+PR_BODY.md
+
+# Project docs / sources Docker doesn't need (the Dockerfile only copies the
+# pre-staged jar + entrypoint.sh; everything else just bloats the build
+# context).
+src/
+docs/
+tasks/
+README.md
+LICENSE
+NOTICE
+CHANGELOG.md
+CONTRIBUTING.md
+*.md

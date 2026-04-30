@@ -207,14 +207,21 @@ small and explicit.
   user-supplied path, joins it with the root, and re-checks containment;
   any escape attempt (`../`, absolute paths, symlink traversal when symlinks
   are off) raises `SecurityException` and aborts the request.
-- **No-delete invariant.** NetCopy is forbidden, statically, from deleting or
-  overwriting user data outside of one whitelisted code path
-  (`SafeFileOps.atomicRename` with `ConflictPolicy.OVERWRITE`, which itself
-  only triggers from an explicit UI action). An ArchUnit test in
-  `src/test/java` rejects any production code that calls `Files.delete*`,
-  `File.delete`, or `Files.move(..., REPLACE_EXISTING)` outside that one
-  method. Sidecar directories under `<file>.netcopy/` are also never deleted
-  by NetCopy itself; they are left for the user or the next run to clean up.
+- **No-delete invariant.** NetCopy is forbidden, statically, from deleting,
+  shrinking, or overwriting user data outside a small whitelist
+  (`SafeFileOps`, `FileFinalizer`, `JsonJobStore`, `FileSidecarStore` — each
+  reviewed manually). An ArchUnit test in `src/test/java` rejects any
+  production code outside that whitelist that calls `Files.delete*`,
+  `File.delete`, `Files.move`, `FileChannel.truncate`, or
+  `RandomAccessFile.setLength`, or that touches the
+  `StandardCopyOption.REPLACE_EXISTING` / `StandardOpenOption.TRUNCATE_EXISTING`
+  fields. Final-file overwrite happens only via
+  `SafeFileOps.atomicRename` with `ConflictPolicy.OVERWRITE`, which itself
+  triggers from an explicit UI action and is double-gated server-side
+  (`acknowledgeOverwrite: true` required in the REST request). Sidecar
+  directories under `<file>.netcopy/` are deleted only by `FileFinalizer`
+  immediately after a successful atomic rename; cancelled / failed transfers
+  leave them in place for the next resume or for the user to clean up.
 - **No TLS.** The token travels in cleartext. NetCopy assumes the LAN is
   trusted. If you need to cross an untrusted network, tunnel it (WireGuard,
   SSH port-forward, stunnel) — do not expose port 7777 or 7778 to the
@@ -306,7 +313,7 @@ Changes to those contracts cascade across the codebase, so run them past
 the maintainer before adjusting.
 
 Forbidden in production code, forever: `Files.delete*`, `File.delete`, and
-`Files.move(..., REPLACE_EXISTING)` outside the whitelisted path in
+`Files.move(..., REPLACE_EXISTING)` outside the small whitelist in
 `SafeFileOps`. ArchUnit will reject the build.
 
 PRs welcome — open one and CI will tell you if you broke something.
