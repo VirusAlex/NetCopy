@@ -28,6 +28,7 @@ container (recommended — no JDK install) or a plain JAR.
 
 ```bash
 docker run -d --name netcopy \
+    --user "$(id -u):$(id -g)" \
     -p 7777:7777 -p 7778:7778 \
     -v /srv/share:/share:ro \
     -v /srv/incoming:/incoming \
@@ -41,8 +42,34 @@ exposed to the peer) and `/incoming` (the destination for incoming files).
 `/var/lib/netcopy` holds resume state and should be a named volume or a
 host path so it survives container restarts.
 
-To pin a specific version, use `ghcr.io/virusalex/netcopy:0.1.0` (or
+To pin a specific version, use `ghcr.io/virusalex/netcopy:0.2.4` (or
 `:main` for the rolling pre-release built from the latest `main` commit).
+
+#### File ownership: run as the host user
+
+The image's `Dockerfile` sets `USER 10001:10001` (a service-account uid
+that doesn't exist on most hosts). Without `--user`, every file NetCopy
+writes to `/incoming` will be owned by uid `10001`, and you'll need
+`sudo` to read or move them as your real user. **Always pass
+`--user "$(id -u):$(id -g)"`** so the container runs as you and the
+created files are owned by you.
+
+If you've already run NetCopy without `--user` and have files / state
+owned by `10001`:
+
+```bash
+# Take ownership of the receive directory and the state volume.
+sudo chown -R "$(id -u):$(id -g)" /srv/incoming
+sudo chown -R "$(id -u):$(id -g)" \
+    "$(docker volume inspect -f '{{ .Mountpoint }}' netcopy-state)"
+```
+
+Then re-run with `--user` and you're back to normal Unix permissions.
+
+Alternative: if you really want files to belong to a different non-root
+user (e.g. a dedicated `media` account), pass that uid/gid instead —
+e.g. `--user 1500:1500`. The container only needs read access to
+`/share` and read+write to `/incoming` and `/var/lib/netcopy`.
 
 ### Plain JAR (needs JDK 25)
 
