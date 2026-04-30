@@ -342,6 +342,22 @@ document.addEventListener('alpine:init', () => {
                     t.currentThroughputBps = evt.currentThroughputBps;
                     t.avgThroughputBps = evt.avgThroughputBps;
                     t.currentFiles = evt.currentFiles || [];
+                    // Merge live FileSnapshot fields (bytesDone / verifyBytesDone / state)
+                    // from currentFiles into the per-file table the detail dialog renders.
+                    // Without this, the dialog's badges never see verifyBytesDone — that
+                    // field is only carried in TransferProgress.currentFiles, never in the
+                    // GET /api/transfers snapshot — so the badge progress bar would freeze
+                    // at the download phase's value while SHA-256 streams the file.
+                    if (t.files && Array.isArray(evt.currentFiles)) {
+                        for (const cf of evt.currentFiles) {
+                            if (!cf || !cf.id) continue;
+                            const row = t.files.find(x => x.id === cf.id);
+                            if (!row) continue;
+                            if (cf.bytesDone != null) row.bytesDone = cf.bytesDone;
+                            if (cf.verifyBytesDone != null) row.verifyBytesDone = cf.verifyBytesDone;
+                            if (cf.state) row.state = cf.state;
+                        }
+                    }
                     if (t.state !== 'paused') t.state = 'running';
                     break;
                 case 'ChunkCompleted':
@@ -679,6 +695,29 @@ function fmtStats(s) {
     return 'p50: ' + formatMs(s.p50Ms) +
            ' · p95: ' + formatMs(s.p95Ms) +
            ' · max: ' + formatMs(s.maxMs);
+}
+
+/**
+ * Per-file detail-dialog badge progress (0–100). The badge background is a hard-stop
+ * gradient driven by --progress; this picks the right denominator for each lifecycle:
+ *   downloading → bytesDone / size  (blue fills as bytes land)
+ *   verifying   → verifyBytesDone / size (gold fills as SHA-256 streams the partial)
+ *   done / skipped → 100  (badge fully colored)
+ *   pending / failed → 0
+ */
+function fileBadgeProgress(f) {
+    if (!f) return 0;
+    const sz = f.size || 0;
+    const state = f.state || 'pending';
+    if (state === 'done' || state === 'skipped') return 100;
+    if (!sz) return 0;
+    if (state === 'downloading') {
+        return Math.min(100, Math.round((f.bytesDone || 0) * 100 / sz));
+    }
+    if (state === 'verifying') {
+        return Math.min(100, Math.round((f.verifyBytesDone || 0) * 100 / sz));
+    }
+    return 0;
 }
 
 /** Compute "wire bytes per second" from a wireTime stats snapshot + per-chunk byte count.

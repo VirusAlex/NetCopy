@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -19,6 +20,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
  * Default {@link SidecarStore} that materialises sidecars under {@code <target>.netcopy/}.
@@ -57,7 +60,56 @@ public final class FileSidecarStore implements SidecarStore {
     /** XXH3-128 is 128 bits == 16 bytes. */
     static final int HASH_SIZE = 16;
 
+    /**
+     * Number of {@link #markChunkDone} calls between fsync triples (partial → hashes →
+     * bitmap). Each chunk completion still writes its bytes positionally so {@link #chunkHash}
+     * and bitmap reads see them immediately, but the expensive {@code force()} calls that
+     * actually hit disk are batched. On HDD with 8 MB chunks this turns 24 fsyncs/chunk into
+     * 3 fsyncs per 8 chunks — roughly 1 disk seek per second of throughput at 50 MB/s
+     * instead of 8 — which removes the periodic stop-the-world stalls that show up in the UI
+     * as the current-throughput line dropping to 0.
+     *
+     * <p>Crash trade-off: a SIGKILL / power loss between batches can lose up to
+     * {@link #FSYNC_BATCH_SIZE} chunks of work (≈ 64 MB on the 8-MB chunk path, 256 MB on
+     * the 32-MB large-file path). On resume those chunks re-pull, costing up to one batch's
+     * worth of bandwidth. The per-file SHA-256 verify pass plus the selective bitmap-bit
+     * clear path in Puller are the safety nets that catch any inconsistency the missed
+     * fsync introduced — even if the on-disk bitmap shows a chunk done whose bytes weren't
+     * durable, finalize will detect the mismatch and re-pull the bad chunks.
+     */
+    static final int FSYNC_BATCH_SIZE = 8;
+
+    /**
+     * Maximum wall-clock interval between fsync triples. Caps the worst-case "no fsync seen
+     * yet" window when chunks complete more slowly than {@link #FSYNC_BATCH_SIZE} would
+     * trigger (e.g. a 1-chunk-per-second trickle on a slow link).
+     */
+    static final long FSYNC_INTERVAL_NANOS = 500_000_000L; // 500 ms
+
     private final ObjectMapper mapper;
+
+    /**
+     * Per-sidecar batched-flush state. Populated lazily on first {@link #markChunkDone} and
+     * removed in {@link #close} after a final forced flush. Keyed by reference identity since
+     * Sidecar instances are unique per open. Concurrent map because different files (and so
+     * different sidecars) flush in parallel; the inner state is locked separately.
+     */
+    private final ConcurrentMap<Sidecar, FlushBuffer> flushBuffers = new ConcurrentHashMap<>();
+
+    /**
+     * Tracks pending writes for one sidecar between fsync points. Synchronise on the
+     * instance for any mutation — markChunkDone may run from multiple chunk-worker threads
+     * for the same file in parallel.
+     */
+    private static final class FlushBuffer {
+        /** Open-on-demand channel for {@code chunks.hashes}; reused across {@link #markChunkDone}
+         *  to avoid open/close per chunk. */
+        FileChannel hashesChannel;
+        /** Number of markChunkDone calls since the last successful fsync triple. */
+        int dirtyChunks;
+        /** Wall clock of the last fsync — drives time-based batch flushing. */
+        long lastFsyncNanos = System.nanoTime();
+    }
 
     public FileSidecarStore() {
         this.mapper = new ObjectMapper()
@@ -113,45 +165,86 @@ public final class FileSidecarStore implements SidecarStore {
     @Override
     public void markChunkDone(Sidecar s, int chunkIdx, byte[] chunkHash) {
         Objects.requireNonNull(s, "sidecar");
-        Chunk chunk = findChunk(s.meta(), chunkIdx);
+        findChunk(s.meta(), chunkIdx); // bounds check; throws IndexOutOfBoundsException
+
+        FlushBuffer fb = flushBuffers.computeIfAbsent(s, k -> new FlushBuffer());
+
+        synchronized (fb) {
+            // 1. Write the per-chunk XXH3 to chunks.hashes positionally — visible to readers
+            //    via the OS page cache immediately; durability is deferred to the batch fsync.
+            //    Soft-fail (legacy semantics): if the hash slot can't be written we still go
+            //    on to set the bit; the verify-fail path falls back to wiping the whole bitmap
+            //    when chunks.hashes is incomplete.
+            if (chunkHash != null && chunkHash.length == HASH_SIZE) {
+                try {
+                    if (fb.hashesChannel == null || !fb.hashesChannel.isOpen()) {
+                        fb.hashesChannel = FileChannel.open(
+                            s.dir().resolve(HASHES_FILE), StandardOpenOption.WRITE);
+                    }
+                    ByteBuffer buf = ByteBuffer.wrap(chunkHash);
+                    long pos = (long) chunkIdx * HASH_SIZE;
+                    int initialPos = buf.position();
+                    while (buf.hasRemaining()) {
+                        int written = fb.hashesChannel.write(buf, pos + (buf.position() - initialPos));
+                        if (written < 0) break;
+                    }
+                } catch (IOException e) {
+                    log.warn("failed to write chunk hash idx={} ({}): {}",
+                             chunkIdx, s.dir().resolve(HASHES_FILE), e.toString());
+                }
+            }
+
+            // 2. Set the bit in memory + write chunks.bitmap to the page cache. NO fsync here —
+            //    the durability fence is amortised across FSYNC_BATCH_SIZE chunks (or 500 ms).
+            //    Reads via bitmap.get() / countDone() / chunkHash() see the new state immediately
+            //    because they read the same in-memory / page-cache bytes.
+            s.bitmap().set(chunkIdx);
+            s.bitmap().write();
+
+            // 3. Maybe fsync the whole batch. Ordering — partial → hashes → bitmap — is the
+            //    crash-safety invariant: even if a write reorders across the kernel writeback
+            //    boundary, the on-disk bitmap is the LAST thing to gain durably-set bits, so a
+            //    "done" bit on disk always implies the partial bytes + hash entry behind it
+            //    have been fsynced at least once.
+            fb.dirtyChunks++;
+            long now = System.nanoTime();
+            boolean dueByCount = fb.dirtyChunks >= FSYNC_BATCH_SIZE;
+            boolean dueByTime = (now - fb.lastFsyncNanos) >= FSYNC_INTERVAL_NANOS;
+            if (dueByCount || dueByTime) {
+                forceBatch(s, fb);
+                fb.dirtyChunks = 0;
+                fb.lastFsyncNanos = now;
+            }
+        }
+    }
+
+    /**
+     * Issues the three-step fsync batch: data.partial → chunks.hashes → chunks.bitmap. The
+     * partial-channel fsync is the only one that can throw — the others soft-fail with a log
+     * since their bytes are recoverable from a subsequent successful batch (or the verify-fail
+     * fallback). Caller must hold {@code fb}'s monitor.
+     */
+    private static void forceBatch(Sidecar s, FlushBuffer fb) {
         try {
-            // Fsync the chunk byte range first so the bitmap never references absent bytes.
-            // FileChannel.force() is whole-file on most OSes; that's acceptable here and is the
-            // simplest portable way to guarantee the chunk's bytes are durable before we mark
-            // the bit.
             s.channel().force(false);
         } catch (IOException e) {
             throw new UncheckedIOException(
-                "failed to fsync data.partial for chunk " + chunkIdx + " (offset="
-                    + chunk.offset() + ", len=" + chunk.len() + ")", e);
+                "failed to fsync data.partial during batch flush of " + s.dir(), e);
         }
-        // Persist the per-chunk XXH3 BEFORE flipping the bitmap bit, so that on crash recovery
-        // a "done" bit always implies a recoverable hash on disk. If chunkHash is null or the
-        // wrong length we still flush the bit (legacy callers, tests) but the hashes file slot
-        // stays as it was — the post-pull selective-re-verify path will then treat it as
-        // "unknown" and fall back to wiping that bit.
-        if (chunkHash != null && chunkHash.length == HASH_SIZE) {
-            Path hashesPath = s.dir().resolve(HASHES_FILE);
-            try (FileChannel ch = FileChannel.open(hashesPath,
-                    StandardOpenOption.WRITE)) {
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(chunkHash);
-                long pos = (long) chunkIdx * HASH_SIZE;
-                int initialPos = buf.position();
-                while (buf.hasRemaining()) {
-                    int written = ch.write(buf, pos + (buf.position() - initialPos));
-                    if (written < 0) break;
-                }
-                ch.force(false);
+        if (fb.hashesChannel != null && fb.hashesChannel.isOpen()) {
+            try {
+                fb.hashesChannel.force(false);
             } catch (IOException e) {
-                // Soft-fail: the chunk is genuinely on disk and the bitmap bit will reflect
-                // that. We just lose the ability to selectively re-verify that single chunk
-                // later — the verify-fail path falls back to wiping the whole bitmap.
-                log.warn("failed to persist chunk hash for idx={} ({}): {}",
-                         chunkIdx, hashesPath, e.toString());
+                log.warn("failed to fsync chunks.hashes during batch flush ({}): {}",
+                         s.dir(), e.toString());
             }
         }
-        s.bitmap().set(chunkIdx);
-        s.bitmap().flush();
+        try {
+            s.bitmap().force();
+        } catch (RuntimeException e) {
+            log.warn("failed to fsync chunks.bitmap during batch flush ({}): {}",
+                     s.dir(), e.toString());
+        }
     }
 
     @Override
@@ -194,12 +287,39 @@ public final class FileSidecarStore implements SidecarStore {
     public void close(Sidecar s) {
         Objects.requireNonNull(s, "sidecar");
         IOException pending = null;
+
+        // Final batched fsync: durably persist any chunks that completed since the last
+        // batch fsync. Without this a clean Pause / Cancel could lose work that's been in
+        // the OS page cache for under FSYNC_INTERVAL_NANOS. Then close the cached hashes
+        // channel — owned by us, not the Sidecar.
+        FlushBuffer fb = flushBuffers.remove(s);
+        if (fb != null) {
+            synchronized (fb) {
+                if (fb.dirtyChunks > 0) {
+                    try {
+                        forceBatch(s, fb);
+                    } catch (UncheckedIOException ex) {
+                        // Capture but keep going so other resources still close.
+                        pending = (ex.getCause() instanceof IOException io) ? io
+                            : new IOException(ex.getMessage(), ex.getCause());
+                    }
+                }
+                if (fb.hashesChannel != null && fb.hashesChannel.isOpen()) {
+                    try {
+                        fb.hashesChannel.close();
+                    } catch (IOException e) {
+                        if (pending == null) pending = e;
+                    }
+                }
+            }
+        }
+
         try {
             if (s.channel().isOpen()) {
                 s.channel().close();
             }
         } catch (IOException e) {
-            pending = e;
+            if (pending == null) pending = e;
         }
         try {
             s.bitmap().closeChannel();

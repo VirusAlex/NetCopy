@@ -576,21 +576,43 @@ body {
     font-size: 12px;
 }
 .detail-file-row:last-child { border-bottom: none; }
+/*
+   Badge doubles as a per-file progress bar (v0.3.1). Two CSS vars drive it:
+     --progress    0..100% (set inline by the template)
+     --badge-fill  the saturated colour shown in the filled portion
+     --badge-base  the dim colour shown in the un-filled portion
+   The hard-stop gradient renders a sharp boundary at --progress, so it reads
+   as a progress bar rather than a fade. Each state maps these vars below:
+   downloading uses dim-blue → bright-blue, verifying uses dim-gold → gold,
+   terminal states (done/skipped/failed) flatten the two so the badge appears
+   uniformly coloured. */
 .detail-file-row .file-state-badge {
+    --progress:   0%;
+    --badge-base: var(--bg-3);
+    --badge-fill: var(--bg-3);
     display: inline-block;
     padding: 1px 6px;
     border-radius: 8px;
     font-size: 10px;
     text-transform: uppercase;
-    background: var(--bg-3);
     text-align: center;
+    color: var(--fg-dim);
+    background:
+        linear-gradient(
+            to right,
+            var(--badge-fill) 0%,
+            var(--badge-fill) var(--progress),
+            var(--badge-base) var(--progress),
+            var(--badge-base) 100%
+        );
+    transition: background 200ms linear;
 }
-.file-state-done .file-state-badge       { background: #2e6f3a; color: #cfe9d2; }
-.file-state-skipped .file-state-badge    { background: #3a4658; color: #b9c5d5; }
-.file-state-downloading .file-state-badge{ background: #2a4a78; color: #c3dbf7; }
-.file-state-verifying .file-state-badge  { background: #6e5a1a; color: #f1e3a8; }
-.file-state-failed .file-state-badge     { background: #6e2a2a; color: #f5c5c5; }
-.file-state-pending .file-state-badge    { background: var(--bg-3); color: var(--text-2, #aaa); }
+.file-state-done .file-state-badge       { --badge-base: #2e6f3a; --badge-fill: #2e6f3a; color: #cfe9d2; }
+.file-state-skipped .file-state-badge    { --badge-base: #3a4658; --badge-fill: #3a4658; color: #b9c5d5; }
+.file-state-downloading .file-state-badge{ --badge-base: #1a2e4a; --badge-fill: #2a4a78; color: #c3dbf7; }
+.file-state-verifying .file-state-badge  { --badge-base: #3a3014; --badge-fill: #6e5a1a; color: #f1e3a8; }
+.file-state-failed .file-state-badge     { --badge-base: #6e2a2a; --badge-fill: #6e2a2a; color: #f5c5c5; }
+.file-state-pending .file-state-badge    { --badge-base: var(--bg-3); --badge-fill: var(--bg-3); color: var(--text-2, #aaa); }
 .detail-file-row .file-rel       { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-file-row .file-size      { font-variant-numeric: tabular-nums; opacity: 0.85; }
 .detail-file-row .file-pct       { font-variant-numeric: tabular-nums; text-align: right; opacity: 0.75; }

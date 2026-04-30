@@ -606,7 +606,17 @@
                     <div class="detail-files">
                         <template x-for="f in ($store.app.selectedTransfer().files || [])" :key="f.id">
                             <div class="detail-file-row" :class="'file-state-' + (f.state || 'pending')">
-                                <span class="file-state-badge" x-text="f.state || 'pending'"></span>
+                                <!--
+                                    Badge doubles as an in-place progress bar: --progress drives a
+                                    hard-stop linear-gradient (see .file-state-badge in style.css)
+                                    so the colored fill grows left-to-right with the file's
+                                    download bytes (blue) or verify bytes (gold). Helps the user
+                                    see verifying-phase progress on multi-GiB files where the
+                                    SHA-256 pass takes 80–160 s on HDD.
+                                -->
+                                <span class="file-state-badge"
+                                      :style="`--progress: ${fileBadgeProgress(f)}%`"
+                                      x-text="f.state || 'pending'"></span>
                                 <span class="file-rel" x-text="f.relPath" :title="f.relPath"></span>
                                 <span class="file-size" x-text="formatBytes(f.bytesDone) + ' / ' + formatBytes(f.size)"></span>
                                 <span class="file-pct"
