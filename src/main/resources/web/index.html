@@ -388,9 +388,33 @@
                             <button class="btn small ghost" @click="$store.app.dismiss(t.id)">Dismiss</button>
                         </span>
                     </div>
+                    <!--
+                        Cancelled / failed transfers are resumable, so the user wants to
+                        see how much is already on disk before clicking Resume. The
+                        backend reconstructs bytesDone from the sidecar bitmap (see
+                        TransferEngine.readDoneBytesFromDisk) — display it here so the
+                        card shows e.g. "12.0 GB / 22.8 GB · 52%".
+                    -->
+                    <div class="progressbar"
+                         x-show="(t.state === 'cancelled' || t.state === 'failed') && t.totalBytes > 0">
+                        <div class="progressbar-fill"
+                             :style="`width: ${percent(t)}%`"></div>
+                    </div>
                     <div class="transfer-stats">
-                        <span x-text="formatBytes(t.totalBytes)"></span>
-                        <span class="dot">&middot;</span>
+                        <template x-if="t.state === 'cancelled' || t.state === 'failed'">
+                            <span>
+                                <span x-text="formatBytes(t.bytesDone) + ' / ' + formatBytes(t.totalBytes)"></span>
+                                <span class="dot">&middot;</span>
+                                <span x-text="percent(t) + '%'"></span>
+                                <span class="dot">&middot;</span>
+                            </span>
+                        </template>
+                        <template x-if="t.state === 'completed'">
+                            <span>
+                                <span x-text="formatBytes(t.totalBytes)"></span>
+                                <span class="dot">&middot;</span>
+                            </span>
+                        </template>
                         <span x-text="formatBps(t.avgThroughputBps) + ' avg'"></span>
                         <span class="dot">&middot;</span>
                         <span x-text="'duration ' + formatDuration(t.totalDurationMs)"></span>
