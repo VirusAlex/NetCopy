@@ -4,11 +4,22 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NetCopy</title>
+    <!-- inline favicon to avoid the GET /favicon.ico 404 in browser logs -->
+    <link rel="icon" href="data:,">
     <link rel="stylesheet" href="style.css">
-    <script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
-    <script defer src="app.js"></script>
-    <script defer src="browser.js"></script>
-    <script defer src="transfer.js"></script>
+
+    <!--
+      Load our own scripts first, synchronously. They expose dualBrowser() /
+      transferDrawer() as globals and register the Alpine.store('app') via an
+      'alpine:init' listener. Alpine itself loads with `defer` afterwards so
+      Alpine.start() runs after DOMContentLoaded and after our listeners are
+      attached. Pinning to an explicit 3.x version avoids unpkg's wildcard
+      resolution returning unexpected builds.
+    -->
+    <script src="app.js"></script>
+    <script src="browser.js"></script>
+    <script src="transfer.js"></script>
+    <script defer src="https://unpkg.com/alpinejs@3.14.5/dist/cdn.min.js"></script>
 </head>
 <body x-data x-init="$store.app.init()">
 
@@ -20,8 +31,13 @@
 
     <div class="topbar-section">
         <label class="field-label">Local token</label>
-        <input type="password"
-               class="text-input"
+        <!-- type="text" deliberately: NetCopy targets a trusted LAN with no
+             TLS, so browsers warn loudly about type="password" on http://.
+             The token is shoulder-surfable either way; visible text just
+             stops Firefox/Chrome from complaining. -->
+        <input type="text"
+               class="text-input mono"
+               autocomplete="off" spellcheck="false"
                placeholder="paste token from server stdout"
                x-model="$store.app.localTokenInput"
                @change="$store.app.applyLocalToken()">
@@ -37,8 +53,9 @@
                placeholder="http://host:7777"
                x-model="$store.app.peerUrl">
         <label class="field-label">Peer token</label>
-        <input type="password"
-               class="text-input"
+        <input type="text"
+               class="text-input mono"
+               autocomplete="off" spellcheck="false"
                placeholder="peer token"
                x-model="$store.app.peerToken">
         <button class="btn primary" @click="$store.app.connectPeer()">Connect peer</button>
