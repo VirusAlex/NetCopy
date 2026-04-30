@@ -192,6 +192,20 @@ public final class JsonJobStore implements JobStore {
     private void ensureJobsDir() {
         try {
             Files.createDirectories(jobsDir);
+        } catch (java.nio.file.AccessDeniedException e) {
+            // The most common cause when running with --user "$(id -u):$(id -g)" against a
+            // named Docker volume: the volume's mount point was created as root by Docker
+            // (or by an earlier run without --user that left files owned by uid 10001),
+            // and our user can't write into it. Surface a clear hint so the user doesn't
+            // have to dig through the trace and the README to figure out the fix.
+            throw new UncheckedIOException(
+                "Failed to create jobs dir " + jobsDir + ": access denied. "
+                    + "If you're running the Docker image with --user, prefer a host bind-mount "
+                    + "for the state directory (e.g. -v ~/.netcopy/state:/var/lib/netcopy) over "
+                    + "a Docker named volume — Docker creates volume mountpoints as root, which "
+                    + "blocks unprivileged container users from writing into them. See README "
+                    + "section 'File ownership: run as the host user'.",
+                e);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to create jobs dir " + jobsDir, e);
         }

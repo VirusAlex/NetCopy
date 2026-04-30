@@ -141,17 +141,16 @@ public final class App implements Callable<Integer> {
             config.followSymlinks()
         );
 
-        // Persistent state for resume
-        Path jobsDir = Paths.get(config.stateDir()).resolve("jobs");
-        try {
-            SafeFileOps.createDirectories(jobsDir, List.of(Paths.get(config.stateDir())));
-        } catch (RuntimeException e) {
-            // SafeFileOps refuses unless the dir is under a receiveRoot, but the state-dir is
-            // always allowed for our own bookkeeping. Fall back to plain Files.createDirectories
-            // through a direct call here is forbidden by ArchUnit, so we just use the JsonJobStore
-            // which itself will Files.createDirectories on the jobs directory if missing.
-        }
-        JsonJobStore jobStore = new JsonJobStore(jobsDir);
+        // Persistent state for resume.
+        //
+        // JsonJobStore's constructor takes the STATE-DIR (e.g. /var/lib/netcopy) and appends
+        // its own "jobs/" subdir internally. We used to pre-resolve "jobs/" here and pass that
+        // to the store, which then appended ANOTHER "jobs/" — files ended up at
+        // <stateDir>/jobs/jobs/<id>.json. Read+write both used the doubled path so things
+        // appeared to work, but the layout was wrong and confused anyone inspecting the volume.
+        // Pass the state dir straight through.
+        Path stateDirPath = Paths.get(config.stateDir());
+        JsonJobStore jobStore = new JsonJobStore(stateDirPath);
         SidecarStore sidecarStore = new FileSidecarStore();
 
         TransferEngine engine = new TransferEngine(jobStore, sidecarStore, progressBus, resolver, hashCache);
