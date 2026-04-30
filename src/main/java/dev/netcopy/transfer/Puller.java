@@ -92,6 +92,11 @@ final class Puller {
      *  show "where did the time go" — source latency vs wire vs fsync. */
     private final dev.netcopy.metrics.ChunkMetrics chunkMetrics = new dev.netcopy.metrics.ChunkMetrics();
 
+    /** Active blob puller, set inside {@link #run} once {@link #createBlobPuller} succeeds.
+     *  Volatile because {@link #requestPause}/{@link #requestCancel} can read it from a
+     *  different thread (engine event loop) and we want them to see the assignment. */
+    private volatile BlobPuller activePuller;
+
     /** Exposed to {@link TransferEngine#buildStatus} via package-private getter; the engine
      *  inlines a snapshot into {@code TransferStatus.metrics}. */
     dev.netcopy.metrics.ChunkMetrics chunkMetrics() {
@@ -127,11 +132,26 @@ final class Puller {
 
     void requestPause() {
         pauseRequested.set(true);
+        // Aggressive abort: closing the BlobPuller closes its connection pool, which closes
+        // every leased socket. In-flight FrameCodec.read calls bomb out with IOException so
+        // chunk workers fail their current attempt; subsequent retries hit a closed pool and
+        // give up after MAX_ATTEMPTS within ~1.5 s. The puller's outer drain loop then
+        // notices pauseRequested and exits with Outcome.PAUSED. Without this, on a slow
+        // (e.g. 100 Mbit) link the user-clicked Pause appears unresponsive for ~40-50 s
+        // while in-flight chunks finish naturally.
+        BlobPuller bp = activePuller;
+        if (bp != null) {
+            try { bp.close(); } catch (Exception ignored) { /* best-effort */ }
+        }
     }
 
     void requestCancel() {
         cancelRequested.set(true);
         pauseRequested.set(true);
+        BlobPuller bp = activePuller;
+        if (bp != null) {
+            try { bp.close(); } catch (Exception ignored) { /* best-effort */ }
+        }
     }
 
     long currentThroughputBps() {
@@ -193,6 +213,10 @@ final class Puller {
         BlobPuller puller;
         try {
             puller = createBlobPuller(job);
+            // Make the puller visible to requestPause/requestCancel so they can force-close
+            // its connection pool and abort in-flight reads instead of waiting for them to
+            // drain naturally.
+            activePuller = puller;
             log.info("job {} blob puller created ({})", job.id(), puller.getClass().getSimpleName());
         } catch (RuntimeException ex) {
             log.error("job {} cannot create blob puller: {}", job.id(), ex.toString());
@@ -369,13 +393,23 @@ final class Puller {
                             try {
                                 pullFile(job, manifest, e, puller, targetBase);
                             } catch (Throwable t) {
-                                failedFiles.incrementAndGet();
-                                markFile(e, "failed", currentBytesDone(e), null);
-                                log.warn("job {} file {} failed: {}",
-                                    job.id(), e.relPath(), t.toString());
-                                bus.publish(new ProgressEvent.FileSkipped(
-                                    job.id(), System.currentTimeMillis(),
-                                    e.id(), e.relPath(), "error: " + t.toString()));
+                                // If pause/cancel forcibly aborted the puller's connection
+                                // pool mid-pull, IOException propagates here — but it's not a
+                                // genuine failure: bytes already on disk are intact (positional
+                                // writes), just not all chunks completed. Don't pretend the
+                                // file failed; mark it back to "pending" so the next resume
+                                // sees it as a regular incomplete file.
+                                if (cancelRequested.get() || pauseRequested.get()) {
+                                    markFile(e, "pending", currentBytesDone(e), null);
+                                } else {
+                                    failedFiles.incrementAndGet();
+                                    markFile(e, "failed", currentBytesDone(e), null);
+                                    log.warn("job {} file {} failed: {}",
+                                        job.id(), e.relPath(), t.toString());
+                                    bus.publish(new ProgressEvent.FileSkipped(
+                                        job.id(), System.currentTimeMillis(),
+                                        e.id(), e.relPath(), "error: " + t.toString()));
+                                }
                             } finally {
                                 fileLimit.release();
                             }
