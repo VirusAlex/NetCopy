@@ -1,0 +1,297 @@
+package dev.netcopy.server.tcp;
+
+import dev.netcopy.config.PathResolver;
+import dev.netcopy.config.TokenGate;
+import dev.netcopy.hash.Hasher;
+import dev.netcopy.hash.Xxh3Hasher;
+import dev.netcopy.transfer.Manifest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Function;
+
+/**
+ * Per-connection state machine for the TCP data plane.
+ *
+ * <p>Conversation:
+ * <ol>
+ *   <li>Read first frame, expect {@link Frame.Hello}. Validate {@code protoVer == 1} and the
+ *       token via {@link TokenGate#matches(String)}. On failure: write {@link Frame.Err} with
+ *       {@link FrameCodec#ERR_INCOMPATIBLE_VERSION} or {@link FrameCodec#ERR_UNAUTHORIZED} and
+ *       close the connection.</li>
+ *   <li>Reply with {@link Frame.HelloOk}.</li>
+ *   <li>Loop:
+ *     <ul>
+ *       <li>{@link Frame.Bye} or EOF — close gracefully.</li>
+ *       <li>{@link Frame.Request} — resolve {@code manifestId} → {@link Manifest},
+ *           {@code fileId} → entry, validate {@code offset}/{@code length}, hash the byte range,
+ *           emit {@link Frame.DataHead} → N × {@link Frame.Data} → {@link Frame.DataEnd}.
+ *           Errors map to {@link FrameCodec#ERR_NOT_FOUND}/{@link FrameCodec#ERR_BAD_REQUEST}/
+ *           {@link FrameCodec#ERR_INTERNAL}.</li>
+ *       <li>Anything else — {@link Frame.Err} with {@link FrameCodec#ERR_BAD_REQUEST} and
+ *           {@code continue}; do not break the connection.</li>
+ *     </ul>
+ *   </li>
+ * </ol>
+ *
+ * <p>Hashing+streaming strategy: the byte range is read from disk in {@value #DATA_CHUNK_BYTES}
+ * chunks; each chunk is fed into a streaming {@link Xxh3Hasher} (one full pass through the
+ * bytes) to compute the canonical xxh3-128 of the range. Once the digest is known we write the
+ * {@link Frame.DataHead}, then we re-read the range and ship it as a sequence of
+ * {@link Frame.Data} frames followed by a single {@link Frame.DataEnd}. Two passes is the price
+ * of placing the hash <em>before</em> the data on the wire — the alternative (buffering the
+ * whole range in memory) would not scale to multi-GB files. The OS page cache absorbs the
+ * second read for any range that fits in RAM.
+ */
+final class TcpConnectionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(TcpConnectionHandler.class);
+
+    /** Per-DATA-frame body size. 256 KiB is well under {@link FrameCodec#MAX_DATA_PAYLOAD}. */
+    static final int DATA_CHUNK_BYTES = 256 * 1024;
+
+    /** Protocol version this server speaks. */
+    static final byte SERVER_PROTO_VER = 1;
+
+    private final TokenGate tokens;
+    private final PathResolver resolver;
+    private final Function<UUID, Optional<Manifest>> manifests;
+
+    TcpConnectionHandler(TokenGate tokens,
+                         PathResolver resolver,
+                         Function<UUID, Optional<Manifest>> manifests) {
+        this.tokens = tokens;
+        this.resolver = resolver;
+        this.manifests = manifests;
+    }
+
+    /**
+     * Drives the conversation on {@code client} until the client says BYE, the connection is
+     * closed, or an unrecoverable error occurs. The caller is responsible for closing
+     * {@code client} when this method returns.
+     */
+    void handle(SocketChannel client) {
+        try {
+            if (!performHandshake(client)) {
+                return;
+            }
+            mainLoop(client);
+        } catch (ClosedChannelException e) {
+            // Expected on shutdown / client disconnect.
+            log.debug("connection closed", e);
+        } catch (IOException e) {
+            log.debug("connection IO error", e);
+        }
+    }
+
+    /**
+     * @return {@code true} if HELLO succeeded and the conversation should continue;
+     *         {@code false} if we already wrote an error and want to close.
+     */
+    private boolean performHandshake(SocketChannel client) throws IOException {
+        Frame first;
+        try {
+            first = FrameCodec.read(client);
+        } catch (EOFException e) {
+            return false;
+        }
+        if (first == null) {
+            return false;
+        }
+        if (!(first instanceof Frame.Hello hello)) {
+            tryWrite(client, new Frame.Err(0, FrameCodec.ERR_BAD_REQUEST,
+                "expected HELLO as first frame"));
+            return false;
+        }
+        if (hello.protoVer() != SERVER_PROTO_VER) {
+            tryWrite(client, new Frame.Err(0, FrameCodec.ERR_INCOMPATIBLE_VERSION,
+                "unsupported protoVer: " + (hello.protoVer() & 0xFF)));
+            return false;
+        }
+        if (!tokens.matches(hello.token())) {
+            tryWrite(client, new Frame.Err(0, FrameCodec.ERR_UNAUTHORIZED, "unauthorized"));
+            return false;
+        }
+        FrameCodec.write(client, new Frame.HelloOk(SERVER_PROTO_VER));
+        return true;
+    }
+
+    private void mainLoop(SocketChannel client) throws IOException {
+        while (!Thread.currentThread().isInterrupted()) {
+            Frame frame;
+            try {
+                frame = FrameCodec.read(client);
+            } catch (EOFException e) {
+                return;
+            }
+            if (frame == null) {
+                return;
+            }
+            switch (frame) {
+                case Frame.Bye _ -> {
+                    return;
+                }
+                case Frame.Request req -> handleRequest(client, req);
+                default -> tryWrite(client, new Frame.Err(0, FrameCodec.ERR_BAD_REQUEST,
+                    "unexpected frame type: " + (frame.type() & 0xFF)));
+            }
+        }
+    }
+
+    private void handleRequest(SocketChannel client, Frame.Request req) throws IOException {
+        Optional<Manifest> manifestOpt = manifests.apply(req.manifestId());
+        if (manifestOpt.isEmpty()) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
+                "manifest not found"));
+            return;
+        }
+        Manifest manifest = manifestOpt.get();
+
+        Manifest.Entry entry = findEntry(manifest, req.fileId());
+        if (entry == null) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
+                "file not found"));
+            return;
+        }
+        if (entry.type() != Manifest.EntryType.FILE) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_BAD_REQUEST,
+                "entry is not a file: " + entry.type().wireName()));
+            return;
+        }
+
+        long size = entry.size();
+        if (req.offset() < 0 || req.length() < 0
+                || req.offset() > size
+                || req.length() > size - req.offset()) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_BAD_REQUEST,
+                "offset/length out of range: offset=" + req.offset()
+                    + ", length=" + req.length() + ", size=" + size));
+            return;
+        }
+
+        Path absPath;
+        try {
+            Path root = resolver.sharedRoot(manifest.rootIdx());
+            absPath = resolver.resolve(root, entry.relPath());
+        } catch (IndexOutOfBoundsException | SecurityException | IllegalArgumentException e) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_INTERNAL,
+                "could not resolve path: " + e.getMessage()));
+            return;
+        }
+
+        try (FileChannel fc = FileChannel.open(absPath, StandardOpenOption.READ)) {
+            byte[] xxh3 = hashRange(fc, req.offset(), req.length());
+            FrameCodec.write(client, new Frame.DataHead(req.reqId(), req.length(), xxh3));
+            streamRange(client, fc, req.reqId(), req.offset(), req.length());
+            FrameCodec.write(client, new Frame.DataEnd(req.reqId()));
+        } catch (java.nio.file.NoSuchFileException e) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
+                "file missing on disk: " + entry.relPath()));
+        } catch (IOException e) {
+            // Try to surface the error; if the socket itself is gone the write will throw and
+            // we propagate so the outer loop can clean up.
+            log.warn("IO error serving reqId={} fileId={}", req.reqId(), req.fileId(), e);
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_INTERNAL,
+                "io error: " + e.getClass().getSimpleName()));
+        }
+    }
+
+    private static Manifest.Entry findEntry(Manifest manifest, String fileId) {
+        if (fileId == null) return null;
+        for (Manifest.Entry e : manifest.entries()) {
+            if (fileId.equals(e.id())) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Streaming xxh3-128 over the byte range. Reads sequentially in {@value #DATA_CHUNK_BYTES}
+     * chunks; total memory footprint per request is one heap buffer of that size.
+     */
+    private static byte[] hashRange(FileChannel fc, long offset, long length) throws IOException {
+        Hasher hasher = new Xxh3Hasher();
+        if (length == 0) {
+            return hasher.digest();
+        }
+        ByteBuffer buf = ByteBuffer.allocate(DATA_CHUNK_BYTES);
+        long remaining = length;
+        long pos = offset;
+        while (remaining > 0) {
+            int wanted = (int) Math.min(buf.capacity(), remaining);
+            buf.clear();
+            buf.limit(wanted);
+            int got = fc.read(buf, pos);
+            if (got < 0) {
+                throw new EOFException("unexpected EOF reading file at offset=" + pos);
+            }
+            if (got == 0) {
+                // Defensive: a zero read with positional FileChannel.read should not occur on a
+                // regular file unless the file shrunk between size check and read. Treat as EOF.
+                throw new EOFException("zero-length read at offset=" + pos);
+            }
+            buf.flip();
+            hasher.update(buf);
+            pos += got;
+            remaining -= got;
+        }
+        return hasher.digest();
+    }
+
+    /**
+     * Reads the byte range from disk and ships it as a sequence of {@link Frame.Data} frames
+     * each carrying ≤ {@value #DATA_CHUNK_BYTES} payload bytes. Reuses one heap buffer for the
+     * disk read; each {@link Frame.Data} gets a fresh trimmed array (the codec keeps no
+     * reference once the frame is written).
+     */
+    private static void streamRange(SocketChannel client, FileChannel fc, int reqId,
+                                    long offset, long length) throws IOException {
+        if (length == 0) {
+            return;
+        }
+        ByteBuffer buf = ByteBuffer.allocate(DATA_CHUNK_BYTES);
+        long remaining = length;
+        long pos = offset;
+        while (remaining > 0) {
+            int wanted = (int) Math.min(buf.capacity(), remaining);
+            buf.clear();
+            buf.limit(wanted);
+            int got = fc.read(buf, pos);
+            if (got < 0) {
+                throw new EOFException("unexpected EOF reading file at offset=" + pos);
+            }
+            if (got == 0) {
+                throw new EOFException("zero-length read at offset=" + pos);
+            }
+            byte[] body = new byte[got];
+            buf.flip();
+            buf.get(body);
+            FrameCodec.write(client, new Frame.Data(reqId, body));
+            pos += got;
+            remaining -= got;
+        }
+    }
+
+    /**
+     * Best-effort write — used when we want to surface an error on a connection that is already
+     * about to be closed. A failure to deliver the error frame is intentionally swallowed.
+     */
+    private static void tryWrite(SocketChannel client, Frame frame) {
+        try {
+            FrameCodec.write(client, frame);
+        } catch (IOException e) {
+            log.debug("failed to write {} on already-failing connection", frame.getClass().getSimpleName(), e);
+        }
+    }
+}
