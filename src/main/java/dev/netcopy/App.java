@@ -166,6 +166,16 @@ public final class App implements Callable<Integer> {
                 staticCfg.directory = "/web";
                 staticCfg.location = Location.CLASSPATH;
             });
+            // Permissive CORS: NetCopy lives on a trusted LAN with token-based
+            // auth, and the UI on host A legitimately needs to fetch /api on
+            // host B. The actual access control is the X-NetCopy-Token header,
+            // not the Origin — without a valid token every request gets 401
+            // regardless of where it came from. So Access-Control-Allow-Origin
+            // is "*", but Allow-Credentials stays false (we don't use cookies).
+            cfg.bundledPlugins.enableCors(cors -> cors.addRule(rule -> {
+                rule.anyHost();
+                rule.exposeHeader("X-Chunk-Hash");
+            }));
         });
 
         // Auth filter for /api/* (except whitelist) and /ws/* — must run before route handlers.
@@ -174,6 +184,12 @@ public final class App implements Callable<Integer> {
             boolean needsAuth = (path.startsWith("/api/") && !AUTH_BYPASS.contains(path))
                 || path.startsWith("/ws/");
             if (!needsAuth) return;
+            // Skip auth on CORS preflight: the browser strips custom headers
+            // (including X-NetCopy-Token) from OPTIONS preflight requests, so
+            // forcing 401 here would break every cross-origin fetch. The CORS
+            // plugin already short-circuits the actual response; we just need
+            // to not get in its way.
+            if ("OPTIONS".equalsIgnoreCase(ctx.method().name())) return;
             String supplied = ctx.header("X-NetCopy-Token");
             if (supplied == null) {
                 // Fallback for WebSocket clients that cannot set custom headers in the browser.
