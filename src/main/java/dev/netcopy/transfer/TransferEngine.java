@@ -216,6 +216,22 @@ public final class TransferEngine implements AutoCloseable {
 
     /** Resumes a paused/cancelled/failed/planned job. No-op if already running. */
     public void resume(String jobId) {
+        resume(jobId, null);
+    }
+
+    /**
+     * Resume variant that accepts a fresh {@code peerToken} from the caller. The token is not
+     * persisted in {@link JobState} for security reasons, so a JVM restart loses it; without
+     * this overload, resuming any job that was paused by {@code docker stop} would always fail
+     * with {@code 401 Unauthorized} from the source. The UI should pass its current peer token
+     * here.
+     *
+     * <p>If {@code peerToken} is {@code null} or blank, the engine falls back to the in-memory
+     * token from a still-live {@link JobHandle} (when resuming an active-but-paused job within
+     * the same JVM); empty token after that means the puller will likely fail fast on the first
+     * blob fetch.
+     */
+    public void resume(String jobId, String peerToken) {
         Objects.requireNonNull(jobId, "jobId");
         if (closed) {
             throw new IllegalStateException("TransferEngine is closed");
@@ -233,11 +249,17 @@ public final class TransferEngine implements AutoCloseable {
         if (job.state() == JobState.JobLifecycle.COMPLETED) {
             return;
         }
-        // Token is not persisted in JobState (security). Resume from a previous peer-token requires
-        // the caller to have re-supplied it via the REST endpoint; we look it up from a previous
-        // handle if available. Otherwise fall back to empty (the puller will likely fail-fast on
-        // unauthorized — that's the expected signal for "user must re-enter the token").
-        String token = (h != null) ? h.peerToken : "";
+        // Prefer a freshly-supplied token, then the in-memory handle's token (same-JVM resume),
+        // then empty (the puller will fail-fast on the source's auth check, which is the expected
+        // signal for "user must re-enter the token").
+        String token;
+        if (peerToken != null && !peerToken.isBlank()) {
+            token = peerToken;
+        } else if (h != null) {
+            token = h.peerToken;
+        } else {
+            token = "";
+        }
         // Reset to RUNNING; the puller flips it again on its first iteration but the explicit flip
         // here is what the UI sees immediately after pressing the button.
         JobState restarted = withState(job, JobState.JobLifecycle.RUNNING);
@@ -318,11 +340,14 @@ public final class TransferEngine implements AutoCloseable {
             return;
         }
         closed = true;
-        // Signal every active puller to stop, then wait briefly for clean shutdown so sidecars
-        // have a chance to fsync.
+        // JVM-shutdown is NOT user-cancellation. Calling requestCancel() here would persist every
+        // in-flight job as CANCELLED, which is terminal and surprises users who expect to docker
+        // restart the container and pick up where they left off. Use requestPause() so the next
+        // boot sees PAUSED and the UI's Resume button works as intended. Explicit user cancel
+        // still goes through cancel(), which uses requestCancel() and persists CANCELLED.
         for (JobHandle h : handles.values()) {
             try {
-                h.puller.requestCancel();
+                h.puller.requestPause();
             } catch (RuntimeException ignored) {
                 // Best-effort.
             }

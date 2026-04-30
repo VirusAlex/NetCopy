@@ -19,9 +19,23 @@ function transferDrawer() {
             // pause/resume/cancel must reach THAT node — calling the
             // wrong side returns 404 because the id only exists on the
             // owner. Default to local for legacy entries with no tag.
+            const path = `/api/transfers/${encodeURIComponent(t.id)}/${kind}`;
+            const opts = { method: 'POST' };
+            if (kind === 'resume') {
+                // On JVM restart the engine no longer has the source-side token in
+                // memory (we never persist tokens). Hand it back so the puller can
+                // re-authenticate to the source. The puller pulls FROM the side
+                // that ISN'T t.host, so the token to send is the OTHER side's:
+                //   t.host === 'local'  → puller=local, source=peer  → peerToken
+                //   t.host === 'peer'   → puller=peer,  source=local → localToken
+                const tokenForSource = (t.host === 'peer') ? store.localToken : store.peerToken;
+                if (tokenForSource) {
+                    opts.body = JSON.stringify({ peerToken: tokenForSource });
+                }
+            }
             const call = (t.host === 'peer')
-                ? store.apiPeer(`/api/transfers/${encodeURIComponent(t.id)}/${kind}`, { method: 'POST' })
-                : store.apiLocal(`/api/transfers/${encodeURIComponent(t.id)}/${kind}`, { method: 'POST' });
+                ? store.apiPeer(path,  opts)
+                : store.apiLocal(path, opts);
             try {
                 await call;
                 // Optimistic state update; WS will overwrite shortly.
