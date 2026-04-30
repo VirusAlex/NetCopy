@@ -1,15 +1,15 @@
 # NetCopy
 
-Fast multi-stream file transfer between two trusted hosts in a LAN. Built for the
-"copy a few hundred GB between my Debian box and your Debian box" case where
-NFS is overkill, `scp` is single-stream, and `rsync` does not give you a
-browsable UI or live progress.
+Fast multi-stream file transfer between two trusted hosts on a LAN. Built for
+the "copy a few hundred GB across the room" case where NFS is overkill,
+`scp` is single-stream, and `rsync` does not give you a browsable UI or live
+progress.
 
-NetCopy runs as a single self-contained JAR on each host. Both peers serve and
-receive at the same time over an authenticated control plane (HTTP + WebSocket)
-and a parallel data plane (HTTP/1.1 with `Range` requests, or a custom TCP
-framing protocol). Transfers resume after kill/network drop via per-file
-sidecar bitmaps and a JSON job store.
+NetCopy runs as a single self-contained JAR (or Docker container) on each
+host. Both peers serve and receive at the same time over an authenticated
+control plane (HTTP + WebSocket) and a parallel data plane (HTTP/1.1 with
+`Range` requests, or a custom TCP framing protocol). Transfers resume after
+kill/network drop via per-file sidecar bitmaps and a JSON job store.
 
 NetCopy is **not**:
 
@@ -19,10 +19,13 @@ NetCopy is **not**:
   bearer token,
 - a backup tool — there is no scheduling, snapshotting, or retention.
 
+Tested on Linux. Runs on macOS and Windows too; see [Known issues](#known-issues)
+for platform caveats.
+
 ## Quick start
 
-You have two equivalent ways to run NetCopy on each Debian host: a Docker
-container (recommended — no JDK install) or a plain JAR.
+Two ways to run NetCopy on each host: a Docker container (recommended — no
+JDK install) or a plain JAR.
 
 ### Docker (no JDK required)
 
@@ -42,54 +45,25 @@ exposed to the peer) and `/incoming` (the destination for incoming files).
 `/var/lib/netcopy` holds resume state and should be a named volume or a
 host bind-mount so it survives container restarts.
 
-To pin a specific version, use `ghcr.io/virusalex/netcopy:0.2.7` (or
+To pin a specific version, use `ghcr.io/virusalex/netcopy:<version>` (or
 `:main` for the rolling pre-release built from the latest `main` commit).
 
-#### File ownership: PUID / PGID
-
-The image's entrypoint starts as root, chowns `/var/lib/netcopy` to the
-uid/gid you pass via `PUID` / `PGID`, then drops privileges via `gosu`
-before launching the JVM. Result: files NetCopy writes to `/incoming`
-end up owned by your real user, no `sudo` needed afterwards. Defaults are
-`PUID=10001` / `PGID=10001` for backward compatibility with images
-before v0.2.7.
-
-This works equally well with a **named volume** (`-v netcopy-state:/var/lib/netcopy`)
-or a **bind-mount** (`-v ~/.netcopy/state:/var/lib/netcopy`) — the entrypoint
-chowns whichever you mount. Bind-mounts whose host directory doesn't yet
-exist get auto-created by Docker as root and chowned at first run.
-
-If you'd been running NetCopy without `PUID`/`PGID` (i.e. on the legacy
-default uid `10001`) and have receive-root files owned by `10001`, take
-ownership once:
-
-```bash
-sudo chown -R "$(id -u):$(id -g)" /srv/incoming
-```
-
-Then re-run with `-e PUID=$(id -u) -e PGID=$(id -g)` and you're on
-normal Unix permissions going forward.
-
-##### Advanced: explicit `--user`
-
-`docker run --user "$(id -u):$(id -g)" ...` still works. The entrypoint
-detects "I'm not root" and skips the chown / gosu step — the caller is
-then responsible for ensuring the state directory is writable by the
-chosen uid (typically a host-owned bind-mount, NOT a fresh named volume,
-which Docker creates as root).
+**File ownership.** `PUID` / `PGID` make NetCopy write files owned by your
+real user — the entrypoint chowns `/var/lib/netcopy`, then drops to that
+uid via `gosu` before launching the JVM. Defaults are `10001:10001` for
+backward compatibility with images before v0.2.7. If you'd previously been
+running without `PUID` / `PGID` and have receive-root files owned by
+`10001`, take ownership once with
+`sudo chown -R "$(id -u):$(id -g)" /srv/incoming`.
 
 ### Plain JAR (needs JDK 25)
 
-```bash
-sudo apt-get install -y openjdk-25-jre-headless
-# put netcopy.jar somewhere convenient
-mkdir -p ~/netcopy && cp /path/to/netcopy.jar ~/netcopy/
-```
-
-Start the daemon on `deb1`:
+Install JDK 25 from your distro's package manager or
+[Adoptium Temurin](https://adoptium.net/), then drop the jar somewhere
+convenient and start it on host A:
 
 ```bash
-java -jar ~/netcopy/netcopy.jar \
+java -jar netcopy.jar \
     --bind 0.0.0.0 --port 7777 --tcp-port 7778 \
     --shared-root /srv/share \
     --receive-root /srv/incoming
@@ -103,29 +77,24 @@ The first line printed on stdout is the auth token, e.g.
 ===========================================================
 ```
 
-Start the daemon on `deb2` with the **same** token (or a different one — both
+Start the daemon on host B with the **same** token (or a different one — both
 hosts only need to know the other's token, not their own):
 
 ```bash
-java -jar ~/netcopy/netcopy.jar \
+java -jar netcopy.jar \
     --bind 0.0.0.0 --port 7777 --tcp-port 7778 \
     --shared-root /home/me/Videos \
     --receive-root /home/me/Downloads \
     --token 8oFqA7n2_kZLpW6cV8kx-mVxYkpJ4u2QH6n0uZ4u2dE
 ```
 
-Open the UI from a browser on either host:
+### Using the UI
 
-```
-http://deb1:7777/
-http://deb2:7777/
-```
-
-In the UI, paste the peer's URL (`http://deb2:7777`) and the peer's token,
-browse the peer's `--shared-root`, select files or folders, pick a
-`--receive-root` on the local side, and start the transfer. Progress is live
-over WebSocket; killing the process and restarting with the same `--state-dir`
-resumes from the last verified chunk.
+Open `http://<host>:7777/` from a browser on either side. Paste the peer's
+URL and the peer's token, browse the peer's `--shared-root`, select files or
+folders, pick a `--receive-root` on the local side, and start the transfer.
+Progress is live over WebSocket; killing the process and restarting with the
+same `--state-dir` resumes from the last verified chunk.
 
 ## CLI flags
 
@@ -243,7 +212,7 @@ small and explicit.
   (`SafeFileOps.atomicRename` with `ConflictPolicy.OVERWRITE`, which itself
   only triggers from an explicit UI action). An ArchUnit test in
   `src/test/java` rejects any production code that calls `Files.delete*`,
-  `File.delete`, or `Files.move(... REPLACE_EXISTING)` outside that one
+  `File.delete`, or `Files.move(..., REPLACE_EXISTING)` outside that one
   method. Sidecar directories under `<file>.netcopy/` are also never deleted
   by NetCopy itself; they are left for the user or the next run to clean up.
 - **No TLS.** The token travels in cleartext. NetCopy assumes the LAN is
@@ -254,7 +223,7 @@ small and explicit.
 ## HTTP vs TCP protocols
 
 Both protocols carry exactly the same bytes (file contents, in chunks, with
-xxh3-128 verification). They differ in how they framed and multiplexed:
+xxh3-128 verification). They differ in framing and multiplexing:
 
 - **HTTP**: one `GET /api/blob/{manifestId}/{fileId}` per chunk, with a
   `Range: bytes=offset-end` header. Connection reuse via keep-alive. Server
@@ -266,9 +235,9 @@ xxh3-128 verification). They differ in how they framed and multiplexed:
   fewer round-trips, less parsing, payload hash sent inline in `DATA_HEAD`.
   Con: needs its own port (`--tcp-port`); not curl-debuggable.
 
-Quantitative comparison (throughput, CPU%, latency to first byte, behaviour
-under packet loss) is produced by the V5 verification pass — see
-[docs/protocol-comparison.md](docs/protocol-comparison.md).
+See [docs/protocol-comparison.md](docs/protocol-comparison.md) for
+quantitative comparison (throughput, CPU%, latency to first byte, behaviour
+under packet loss).
 
 ## Building from source
 
@@ -296,7 +265,7 @@ Two distribution channels, both populated by the same release workflow:
 | Tag | When updated |
 |---|---|
 | `latest` | Highest tagged stable release (`vX.Y.Z`), once 1.x ships. |
-| `<version>` (e.g. `0.1.0`) | Pinned to that tag, never overwritten. |
+| `<version>` (e.g. `0.3.2`) | Pinned to that tag, never overwritten. |
 | `main` | Rolling — overwritten by every push to `main`. Pre-release. |
 
 **Plain jars** on
@@ -309,76 +278,16 @@ Two distribution channels, both populated by the same release workflow:
 
 There are no Maven Central artifacts; NetCopy is a daemon, not a library.
 
-## Releasing
-
-Cutting a release is a one-step process driven by a git tag.
-
-```bash
-# 1. Bump CHANGELOG / docs as needed, commit on main.
-# 2. Tag the commit. The tag name drives both the GitHub Release version
-#    AND the docker image version.
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-GitHub Actions then runs `.github/workflows/release.yml`:
-
-1. Sets the pom version to the tag (`v0.1.0` → `0.1.0`).
-2. Runs `./mvnw -B verify` (full test suite + shaded jar).
-3. Renames `target/netcopy.jar` → `release/netcopy-0.1.0.jar`.
-4. Builds and pushes a Docker image to GHCR:
-   `ghcr.io/virusalex/netcopy:0.1.0` and `:latest` (latest only when the
-   version is not 0.x).
-5. Creates a GitHub Release titled "NetCopy 0.1.0" with auto-generated
-   notes (commits since the previous tag) and the jar attached. `0.x`
-   releases are flagged as pre-release by default.
-
-The same workflow also fires on every push to `main`, but as a *snapshot*
-build: it pushes `ghcr.io/virusalex/netcopy:main` and rewrites the rolling
-`Main snapshot` Release on GitHub. No tag bump needed; the previous
-snapshot's tag is deleted and recreated each time.
-
-Tags must be `v<semver>`; anything else only triggers the snapshot path.
-To delete a botched stable release, remove the tag
-(`git push --delete origin v0.1.0`) **and** delete the Release in the
-GitHub UI before re-tagging.
-
-## Project layout
-
-```
-src/main/java/dev/netcopy/
-├── App.java                 — picocli entry point, Javalin wiring
-├── config/                  — RuntimeConfig, PathResolver, TokenGate
-├── server/                  — REST routes (Browse, Manifest, Hash, Blob), WebSocket
-│   └── tcp/                 — BlobTcpServer + Frame + FrameCodec
-├── transfer/                — ManifestPlanner, ChunkPlanner, ChunkWorker,
-│                              BlobPuller (Http/Tcp impls), FileFinalizer,
-│                              ThroughputMeter, TcpConnectionPool
-├── state/                   — SidecarStore, ChunkBitmap, JsonJobStore, JobState
-├── hash/                    — Xxh3Hasher, ChunkVerifier, HashCache
-├── fs/                      — SafeFileOps, ConflictResolver (the only writers)
-├── progress/                — ProgressBus + sealed ProgressEvent hierarchy
-└── util/                    — ByteUnits and friends
-```
-
-UI assets are bundled under `src/main/resources/web/` and served as static
-files by Javalin at `/`.
-
-The `tasks/` directory holds the wave-based development plan; the
-`tasks/contracts/` subdirectory contains frozen API definitions
-(REST schemas, sealed-interface signatures, TCP wire format). These are
-authoritative — implementations match them, not the other way round.
-
 ## Known issues
 
 - **Windows + Java NIO `Selector` loopback.** On some Windows hosts (notably
   with certain antivirus suites or VPN clients running in user mode), Java's
   NIO `Selector` self-pipe wakeup over loopback can hang or be silently
   dropped, which manifests as the TCP blob server failing to accept
-  connections from `127.0.0.1`. NetCopy's primary supported platform is
-  Linux; on Windows, run on a real LAN address rather than `127.0.0.1`,
-  temporarily disable the AV/VPN, or set `--tcp-port 0` to fall back to the
-  HTTP data plane.
+  connections from `127.0.0.1`. Workaround: run on a real LAN address rather
+  than `127.0.0.1`, temporarily disable the AV/VPN, or set `--tcp-port 0`
+  to fall back to the HTTP data plane. NetCopy's primary supported platform
+  is Linux.
 - **`source_changed` after long pauses.** A transfer that is paused for hours
   while the source file is actively being edited will fail-safe rather than
   produce a corrupted target. Re-plan the manifest from the UI to pick up the
@@ -391,31 +300,13 @@ More: see [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Contributing
 
-Development is organised in **waves** under `tasks/`:
+Frozen API surface lives in `tasks/contracts/` (`interfaces.md` for Java
+signatures, `data-formats.md` for JSON schemas and the TCP wire format).
+Changes to those contracts cascade across the codebase, so run them past
+the maintainer before adjusting.
 
-- `tasks/wave0/` — skeleton & CI
-- `tasks/wave1/` — leaf libraries (paths, hashing, framing, sidecar, jobs)
-- `tasks/wave2/` — server-side routes and TCP server
-- `tasks/wave3/` — client-side pullers and finalizer
-- `tasks/wave4/` — engine, UI, docs
-- `tasks/verify/` — ArchUnit, contract tests, resume scenarios, two-node
-  integration, protocol benchmarks
+Forbidden in production code, forever: `Files.delete*`, `File.delete`, and
+`Files.move(..., REPLACE_EXISTING)` outside the whitelisted path in
+`SafeFileOps`. ArchUnit will reject the build.
 
-Each task is a single Markdown file describing scope, dependencies, files
-to create, and acceptance criteria. The frozen API surface between waves
-lives in `tasks/contracts/` (`interfaces.md` for Java signatures,
-`data-formats.md` for JSON schemas and the TCP wire format). Changes to
-those contracts require coordination because parallel tasks depend on them.
-
-Workflow:
-
-1. One task per branch: `task/T<id>-<slug>`, typically in a git worktree
-   under `.worktrees/`.
-2. Each task only writes files listed in its own `Создаваемые файлы`
-   section. Shared files (`pom.xml`, `App.java`, `ArchitectureTest.java`)
-   are owned by exactly one task at a time.
-3. Agents commit locally; the human team lead opens the PR, reviews CI,
-   and squash-merges.
-4. Forbidden in production code, forever: `Files.delete*`, `File.delete`,
-   and `Files.move(..., REPLACE_EXISTING)` outside the whitelisted path in
-   `SafeFileOps`. ArchUnit will reject the build.
+PRs welcome — open one and CI will tell you if you broke something.
