@@ -1,0 +1,367 @@
+/* NetCopy - root Alpine store, fetch wrappers, WebSocket lifecycle, formatters. */
+
+document.addEventListener('alpine:init', () => {
+    Alpine.store('app', {
+        // ---- credentials & connectivity ---------------------------------
+        localToken: null,
+        localTokenInput: '',
+        peerUrl: '',
+        peerToken: '',
+        localOk: false,
+        peerOk: false,
+        hostname: '',
+
+        // ---- transfers + ws ---------------------------------------------
+        transfers: [],          // [{ id, state, protocol, bytesDone, totalBytes, ... }]
+        ws: null,
+        wsConnected: false,
+        wsReconnectTimer: null,
+        wsReconnectAttempts: 0,
+        drawerOpen: true,
+
+        // ---- init -------------------------------------------------------
+        init() {
+            // Restore from localStorage where reasonable. Tokens are
+            // intentionally NOT persisted to avoid leaving them on disk.
+            const url = localStorage.getItem('netcopy.peerUrl');
+            if (url) this.peerUrl = url;
+
+            this.hostname = window.location.hostname || 'localhost';
+            this.refreshLoop();
+        },
+
+        // ---- token management -------------------------------------------
+        applyLocalToken() {
+            const t = (this.localTokenInput || '').trim();
+            if (!t) {
+                this.localToken = null;
+                this.localOk = false;
+                this.closeWs();
+                return;
+            }
+            this.localToken = t;
+            this.checkLocal();
+        },
+
+        async checkLocal() {
+            // /api/health returns ok regardless of token. We check an
+            // authed endpoint to verify the token actually works.
+            try {
+                const r = await fetch('/api/browse-local?root=0&path=', {
+                    headers: { 'X-NetCopy-Token': this.localToken }
+                });
+                this.localOk = r.ok;
+                if (r.ok) {
+                    this.openWs();
+                    // browser.js subscribes to a refresh signal
+                    document.dispatchEvent(new CustomEvent('netcopy:local-ready'));
+                }
+            } catch (_) {
+                this.localOk = false;
+            }
+        },
+
+        async connectPeer() {
+            if (!this.peerUrl || !this.peerToken) {
+                this.peerOk = false;
+                return;
+            }
+            localStorage.setItem('netcopy.peerUrl', this.peerUrl);
+            try {
+                const r = await fetch(this.normalisedPeerUrl() + '/api/browse?root=0&path=', {
+                    headers: { 'X-NetCopy-Token': this.peerToken }
+                });
+                this.peerOk = r.ok;
+                if (r.ok) {
+                    document.dispatchEvent(new CustomEvent('netcopy:peer-ready'));
+                }
+            } catch (_) {
+                this.peerOk = false;
+            }
+        },
+
+        normalisedPeerUrl() {
+            let u = (this.peerUrl || '').trim();
+            if (u.endsWith('/')) u = u.slice(0, -1);
+            return u;
+        },
+
+        // ---- fetch helpers ----------------------------------------------
+        async apiLocal(path, options = {}) {
+            return this._authedFetch('', path, this.localToken, options);
+        },
+
+        async apiPeer(path, options = {}) {
+            return this._authedFetch(this.normalisedPeerUrl(), path, this.peerToken, options);
+        },
+
+        async _authedFetch(base, path, token, options) {
+            const headers = Object.assign({}, options.headers || {});
+            if (token) headers['X-NetCopy-Token'] = token;
+            if (options.body && !headers['Content-Type']) {
+                headers['Content-Type'] = 'application/json';
+            }
+            const r = await fetch(base + path, Object.assign({}, options, { headers }));
+            if (!r.ok) {
+                const text = await r.text().catch(() => '');
+                const err = new Error(`${r.status} ${r.statusText}: ${text}`);
+                err.status = r.status;
+                throw err;
+            }
+            const ctype = r.headers.get('content-type') || '';
+            if (ctype.includes('application/json')) return r.json();
+            return r.text();
+        },
+
+        // ---- WebSocket --------------------------------------------------
+        openWs() {
+            if (!this.localToken) return;
+            this.closeWs();
+            const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const url = `${proto}//${window.location.host}/ws/progress?token=${encodeURIComponent(this.localToken)}`;
+            try {
+                this.ws = new WebSocket(url);
+            } catch (e) {
+                console.warn('[netcopy] ws ctor failed', e);
+                this.scheduleReconnect();
+                return;
+            }
+            this.ws.onopen = () => {
+                this.wsConnected = true;
+                this.wsReconnectAttempts = 0;
+                // Subscribe to all currently-known transfers (they may have
+                // been resumed from disk).
+                this.transfers.forEach(t => this.wsSubscribe(t.id));
+            };
+            this.ws.onclose = () => {
+                this.wsConnected = false;
+                this.scheduleReconnect();
+            };
+            this.ws.onerror = () => {
+                // close handler will run after this.
+                this.wsConnected = false;
+            };
+            this.ws.onmessage = (ev) => this.handleWsMessage(ev.data);
+        },
+
+        closeWs() {
+            if (this.wsReconnectTimer) {
+                clearTimeout(this.wsReconnectTimer);
+                this.wsReconnectTimer = null;
+            }
+            if (this.ws) {
+                try { this.ws.onclose = null; this.ws.close(); } catch (_) {}
+                this.ws = null;
+            }
+            this.wsConnected = false;
+        },
+
+        scheduleReconnect() {
+            if (!this.localToken) return;
+            if (this.wsReconnectTimer) return;
+            // Exponential backoff capped at 15s.
+            const n = Math.min(this.wsReconnectAttempts, 6);
+            const delay = Math.min(15000, 500 * Math.pow(2, n));
+            this.wsReconnectAttempts++;
+            this.wsReconnectTimer = setTimeout(() => {
+                this.wsReconnectTimer = null;
+                this.openWs();
+            }, delay);
+        },
+
+        wsSubscribe(transferId) {
+            if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+            this.ws.send(JSON.stringify({ type: 'Subscribe', transferId }));
+        },
+
+        handleWsMessage(raw) {
+            let evt;
+            try { evt = JSON.parse(raw); } catch (_) { return; }
+            if (!evt || !evt.type) return;
+            const id = evt.transferId;
+            const t = this.findOrCreateTransfer(id);
+            switch (evt.type) {
+                case 'ManifestReady':
+                    t.totalBytes = evt.totalBytes;
+                    t.totalFiles = evt.totalFiles;
+                    break;
+                case 'TransferStarted':
+                    t.protocol = evt.protocol || t.protocol;
+                    t.state = 'running';
+                    t.startedAt = evt.timestamp;
+                    break;
+                case 'TransferProgress':
+                    t.bytesDone = evt.bytesDone;
+                    t.totalBytes = evt.totalBytes;
+                    t.filesDone = evt.filesDone;
+                    t.totalFiles = evt.totalFiles;
+                    t.currentThroughputBps = evt.currentThroughputBps;
+                    t.avgThroughputBps = evt.avgThroughputBps;
+                    t.currentFiles = evt.currentFiles || [];
+                    if (t.state !== 'paused') t.state = 'running';
+                    break;
+                case 'ChunkCompleted':
+                    // bytesDone is also reported via TransferProgress; we
+                    // only use this to keep current-file feedback fresh.
+                    break;
+                case 'FileCompleted':
+                    t.filesDone = (t.filesDone || 0) + 1;
+                    break;
+                case 'FileSkipped':
+                    t.filesDone = (t.filesDone || 0) + 1;
+                    break;
+                case 'TransferPaused':
+                    t.state = 'paused';
+                    break;
+                case 'TransferCompleted':
+                    t.state = 'completed';
+                    t.totalDurationMs = evt.totalDurationMs;
+                    t.avgThroughputBps = evt.avgThroughputBps;
+                    t.protocol = evt.protocol || t.protocol;
+                    t.bytesDone = t.totalBytes;
+                    t.filesDone = t.totalFiles;
+                    break;
+                case 'TransferFailed':
+                    t.state = 'failed';
+                    t.failureReason = evt.reason + (evt.detail ? ': ' + evt.detail : '');
+                    break;
+            }
+        },
+
+        findOrCreateTransfer(id) {
+            let t = this.transfers.find(x => x.id === id);
+            if (t) return t;
+            t = {
+                id,
+                state: 'planned',
+                protocol: 'http',
+                bytesDone: 0,
+                totalBytes: 0,
+                filesDone: 0,
+                totalFiles: 0,
+                currentThroughputBps: 0,
+                avgThroughputBps: 0,
+                currentFiles: [],
+                createdAt: Date.now(),
+                totalDurationMs: null,
+                failureReason: null,
+            };
+            this.transfers.push(t);
+            this.wsSubscribe(id);
+            return t;
+        },
+
+        // ---- selectors --------------------------------------------------
+        activeTransfers() {
+            return this.transfers.filter(t =>
+                t.state === 'running' || t.state === 'paused' || t.state === 'planned');
+        },
+        completedTransfers() {
+            return this.transfers.filter(t =>
+                t.state === 'completed' || t.state === 'failed' || t.state === 'cancelled');
+        },
+
+        clearCompleted() {
+            this.transfers = this.transfers.filter(t =>
+                !(t.state === 'completed' || t.state === 'failed' || t.state === 'cancelled'));
+        },
+        dismiss(id) {
+            this.transfers = this.transfers.filter(t => t.id !== id);
+        },
+
+        // ---- periodic poller -------------------------------------------
+        // The WS feed is the primary source, but we poll /api/transfers
+        // every 5s as a safety net (e.g. a transfer was started by another
+        // browser tab, or we missed events while disconnected).
+        async refreshLoop() {
+            const tick = async () => {
+                if (this.localToken && this.localOk) {
+                    try {
+                        const list = await this.apiLocal('/api/transfers');
+                        if (Array.isArray(list)) this.mergeServerTransfers(list);
+                    } catch (_) { /* ignore */ }
+                }
+                setTimeout(tick, 5000);
+            };
+            tick();
+        },
+
+        mergeServerTransfers(list) {
+            for (const s of list) {
+                const t = this.findOrCreateTransfer(s.id);
+                // Don't clobber WS-driven progress with stale data: only
+                // adopt fields where the server's snapshot is newer or we
+                // have nothing yet.
+                t.state = s.state || t.state;
+                t.protocol = s.protocol || t.protocol;
+                t.totalBytes = s.totalBytes ?? t.totalBytes;
+                t.totalFiles = s.totalFiles ?? t.totalFiles;
+                if (s.bytesDone != null && s.bytesDone >= (t.bytesDone || 0)) {
+                    t.bytesDone = s.bytesDone;
+                }
+                if (s.filesDone != null && s.filesDone >= (t.filesDone || 0)) {
+                    t.filesDone = s.filesDone;
+                }
+                if (s.avgThroughputBps != null) t.avgThroughputBps = s.avgThroughputBps;
+                if (s.currentThroughputBps != null) t.currentThroughputBps = s.currentThroughputBps;
+                if (s.totalDurationMs != null) t.totalDurationMs = s.totalDurationMs;
+                if (s.peerUrl) t.peerUrl = s.peerUrl;
+            }
+        },
+    });
+});
+
+// ---------- formatters (used by templates) ------------------------------
+
+function formatBytes(n) {
+    if (n == null || isNaN(n)) return '';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    let i = 0; let v = Number(n);
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return v.toFixed(v >= 100 || i === 0 ? 0 : v >= 10 ? 1 : 2) + ' ' + u[i];
+}
+
+function formatBps(n) {
+    if (n == null || isNaN(n) || n <= 0) return '0 B/s';
+    return formatBytes(n) + '/s';
+}
+
+function formatMtime(ms) {
+    if (!ms) return '';
+    // Server emits seconds (epoch) for browse mtime; convert if needed.
+    const t = ms < 1e12 ? ms * 1000 : ms;
+    const d = new Date(t);
+    if (isNaN(d.getTime())) return '';
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+}
+
+function formatDuration(ms) {
+    if (ms == null || ms < 0) return '-';
+    const s = Math.round(ms / 1000);
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    const rs = s % 60;
+    if (m < 60) return `${m}m ${rs}s`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return `${h}h ${rm}m`;
+}
+
+function formatEta(t) {
+    if (!t || !t.totalBytes || !t.bytesDone) return '-';
+    const remaining = t.totalBytes - t.bytesDone;
+    if (remaining <= 0) return '0s';
+    const bps = t.currentThroughputBps || t.avgThroughputBps;
+    if (!bps || bps <= 0) return '-';
+    return formatDuration((remaining / bps) * 1000);
+}
+
+function shortId(id) {
+    if (!id) return '';
+    return id.length > 8 ? id.slice(0, 8) : id;
+}

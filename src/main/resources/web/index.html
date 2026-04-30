@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NetCopy</title>
+    <link rel="stylesheet" href="style.css">
+    <script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <script defer src="app.js"></script>
+    <script defer src="browser.js"></script>
+    <script defer src="transfer.js"></script>
+</head>
+<body x-data x-init="$store.app.init()">
+
+<header class="topbar">
+    <div class="brand">
+        <span class="brand-mark">NetCopy</span>
+        <span class="hostname" x-text="$store.app.hostname || 'localhost'"></span>
+    </div>
+
+    <div class="topbar-section">
+        <label class="field-label">Local token</label>
+        <input type="password"
+               class="text-input"
+               placeholder="paste token from server stdout"
+               x-model="$store.app.localTokenInput"
+               @change="$store.app.applyLocalToken()">
+        <span class="status-pill"
+              :class="$store.app.localOk ? 'ok' : 'bad'"
+              x-text="$store.app.localOk ? 'connected' : 'disconnected'"></span>
+    </div>
+
+    <div class="topbar-section">
+        <label class="field-label">Peer URL</label>
+        <input type="text"
+               class="text-input"
+               placeholder="http://host:7777"
+               x-model="$store.app.peerUrl">
+        <label class="field-label">Peer token</label>
+        <input type="password"
+               class="text-input"
+               placeholder="peer token"
+               x-model="$store.app.peerToken">
+        <button class="btn primary" @click="$store.app.connectPeer()">Connect peer</button>
+        <span class="status-pill"
+              :class="$store.app.peerOk ? 'ok' : 'bad'"
+              x-text="$store.app.peerOk ? 'peer ok' : 'no peer'"></span>
+    </div>
+</header>
+
+<main class="panels" x-data="dualBrowser()">
+    <section class="panel">
+        <div class="panel-header">
+            <span class="panel-title">Local</span>
+            <select class="select" x-model.number="local.rootIdx" @change="local.refresh()">
+                <template x-for="(r, i) in local.roots" :key="i">
+                    <option :value="i" x-text="r"></option>
+                </template>
+            </select>
+        </div>
+        <div class="breadcrumb">
+            <span class="crumb" @click="local.goPath('')">/</span>
+            <template x-for="(c, i) in local.crumbs" :key="i">
+                <span>
+                    <span class="crumb-sep">/</span>
+                    <span class="crumb" @click="local.goCrumb(i)" x-text="c"></span>
+                </span>
+            </template>
+        </div>
+        <div class="filelist" :class="{ 'is-loading': local.loading }">
+            <div class="filelist-head">
+                <span class="col-check">
+                    <input type="checkbox"
+                           :checked="local.allSelected()"
+                           @change="local.toggleAll($event.target.checked)">
+                </span>
+                <span class="col-name">Name</span>
+                <span class="col-size">Size</span>
+                <span class="col-mtime">Modified</span>
+            </div>
+            <div class="filelist-body">
+                <div class="filerow"
+                     x-show="local.path"
+                     @dblclick="local.goUp()">
+                    <span class="col-check"></span>
+                    <span class="col-name">..</span>
+                    <span class="col-size"></span>
+                    <span class="col-mtime"></span>
+                </div>
+                <template x-for="e in local.entries" :key="e.name">
+                    <div class="filerow"
+                         :class="{ 'is-dir': e.type === 'dir', 'is-selected': local.isSelected(e) }"
+                         @click="local.onRowClick($event, e)"
+                         @dblclick="local.onRowDblClick(e)">
+                        <span class="col-check">
+                            <input type="checkbox"
+                                   :checked="local.isSelected(e)"
+                                   @click.stop
+                                   @change="local.toggleOne(e, $event.target.checked)">
+                        </span>
+                        <span class="col-name" x-text="e.name + (e.type === 'dir' ? '/' : '')"></span>
+                        <span class="col-size" x-text="e.type === 'file' ? formatBytes(e.size) : ''"></span>
+                        <span class="col-mtime" x-text="formatMtime(e.mtime)"></span>
+                    </div>
+                </template>
+                <div class="filelist-empty"
+                     x-show="!local.loading && local.entries.length === 0">
+                    <span x-text="local.error || 'empty'"></span>
+                </div>
+            </div>
+        </div>
+        <div class="panel-footer">
+            <span class="hint" x-text="local.selection.length + ' selected'"></span>
+        </div>
+    </section>
+
+    <div class="panel-divider">
+        <button class="btn copy-btn"
+                :disabled="!canCopyToPeer()"
+                @click="openModal('toPeer')"
+                title="Copy from local to peer">Copy &rarr;</button>
+        <button class="btn copy-btn"
+                :disabled="!canCopyToLocal()"
+                @click="openModal('toLocal')"
+                title="Copy from peer to local">&larr; Copy</button>
+    </div>
+
+    <section class="panel">
+        <div class="panel-header">
+            <span class="panel-title">Peer</span>
+            <select class="select" x-model.number="peer.rootIdx" @change="peer.refresh()">
+                <template x-for="(r, i) in peer.roots" :key="i">
+                    <option :value="i" x-text="r"></option>
+                </template>
+            </select>
+        </div>
+        <div class="breadcrumb">
+            <span class="crumb" @click="peer.goPath('')">/</span>
+            <template x-for="(c, i) in peer.crumbs" :key="i">
+                <span>
+                    <span class="crumb-sep">/</span>
+                    <span class="crumb" @click="peer.goCrumb(i)" x-text="c"></span>
+                </span>
+            </template>
+        </div>
+        <div class="filelist" :class="{ 'is-loading': peer.loading }">
+            <div class="filelist-head">
+                <span class="col-check">
+                    <input type="checkbox"
+                           :checked="peer.allSelected()"
+                           @change="peer.toggleAll($event.target.checked)">
+                </span>
+                <span class="col-name">Name</span>
+                <span class="col-size">Size</span>
+                <span class="col-mtime">Modified</span>
+            </div>
+            <div class="filelist-body">
+                <div class="filerow"
+                     x-show="peer.path"
+                     @dblclick="peer.goUp()">
+                    <span class="col-check"></span>
+                    <span class="col-name">..</span>
+                    <span class="col-size"></span>
+                    <span class="col-mtime"></span>
+                </div>
+                <template x-for="e in peer.entries" :key="e.name">
+                    <div class="filerow"
+                         :class="{ 'is-dir': e.type === 'dir', 'is-selected': peer.isSelected(e) }"
+                         @click="peer.onRowClick($event, e)"
+                         @dblclick="peer.onRowDblClick(e)">
+                        <span class="col-check">
+                            <input type="checkbox"
+                                   :checked="peer.isSelected(e)"
+                                   @click.stop
+                                   @change="peer.toggleOne(e, $event.target.checked)">
+                        </span>
+                        <span class="col-name" x-text="e.name + (e.type === 'dir' ? '/' : '')"></span>
+                        <span class="col-size" x-text="e.type === 'file' ? formatBytes(e.size) : ''"></span>
+                        <span class="col-mtime" x-text="formatMtime(e.mtime)"></span>
+                    </div>
+                </template>
+                <div class="filelist-empty"
+                     x-show="!peer.loading && peer.entries.length === 0">
+                    <span x-text="peer.error || 'no peer / empty'"></span>
+                </div>
+            </div>
+        </div>
+        <div class="panel-footer">
+            <span class="hint" x-text="peer.selection.length + ' selected'"></span>
+        </div>
+    </section>
+
+    <!-- Transfer creation modal -->
+    <div class="modal-backdrop" x-show="modal.open" x-cloak @click.self="closeModal()">
+        <div class="modal">
+            <header class="modal-header">
+                <h3 x-text="modal.direction === 'toPeer' ? 'Copy local &rarr; peer' : 'Copy peer &rarr; local'"></h3>
+                <button class="btn ghost" @click="closeModal()">&times;</button>
+            </header>
+
+            <div class="modal-body">
+                <div class="modal-row">
+                    <span class="field-label">Source</span>
+                    <span x-text="modal.summary"></span>
+                </div>
+
+                <div class="modal-row">
+                    <span class="field-label">Target subdir</span>
+                    <input type="text"
+                           class="text-input grow"
+                           x-model="modal.targetSubdir"
+                           placeholder="e.g. from-deb1/2026-04-29">
+                </div>
+
+                <div class="modal-row">
+                    <span class="field-label">Target root</span>
+                    <select class="select" x-model.number="modal.targetRootIdx">
+                        <template x-for="(r, i) in modal.targetRoots" :key="i">
+                            <option :value="i" x-text="r"></option>
+                        </template>
+                    </select>
+                </div>
+
+                <fieldset class="modal-group">
+                    <legend>Protocol</legend>
+                    <label><input type="radio" value="http" x-model="modal.protocol"> HTTP</label>
+                    <label><input type="radio" value="tcp"  x-model="modal.protocol"> TCP</label>
+                </fieldset>
+
+                <fieldset class="modal-group">
+                    <legend>Conflict policy</legend>
+                    <label><input type="radio" value="skip"      x-model="modal.conflictPolicy"> Skip existing</label>
+                    <label><input type="radio" value="rename"    x-model="modal.conflictPolicy"> Rename new (suffix)</label>
+                    <label><input type="radio" value="overwrite" x-model="modal.conflictPolicy"> Overwrite</label>
+                    <div class="warn" x-show="modal.conflictPolicy === 'overwrite'">
+                        <label>
+                            <input type="checkbox" x-model="modal.overwriteConfirm">
+                            I understand this destroys existing files at the destination.
+                        </label>
+                    </div>
+                </fieldset>
+
+                <fieldset class="modal-group">
+                    <legend>Parallelism</legend>
+                    <label>Files
+                        <input type="number" min="1" max="32"
+                               class="text-input narrow"
+                               x-model.number="modal.fileParallelism">
+                    </label>
+                    <label>Chunks per file
+                        <input type="number" min="1" max="64"
+                               class="text-input narrow"
+                               x-model.number="modal.chunksPerFile">
+                    </label>
+                </fieldset>
+
+                <div class="modal-error" x-show="modal.error" x-text="modal.error"></div>
+            </div>
+
+            <footer class="modal-footer">
+                <button class="btn" @click="closeModal()">Cancel</button>
+                <button class="btn primary"
+                        :disabled="!canSubmit()"
+                        @click="submitTransfer()"
+                        x-text="modal.submitting ? 'Starting...' : 'Start transfer'"></button>
+            </footer>
+        </div>
+    </div>
+</main>
+
+<!-- Bottom drawer: transfers -->
+<aside class="drawer" :class="{ collapsed: !$store.app.drawerOpen }">
+    <div class="drawer-handle" @click="$store.app.drawerOpen = !$store.app.drawerOpen">
+        <span x-text="$store.app.drawerOpen ? 'Hide transfers' : 'Show transfers'"></span>
+        <span class="drawer-counts">
+            <span x-text="$store.app.activeTransfers().length + ' active'"></span>
+            <span class="dot">&middot;</span>
+            <span x-text="$store.app.completedTransfers().length + ' done'"></span>
+        </span>
+        <span class="ws-status"
+              :class="$store.app.wsConnected ? 'ok' : 'bad'"
+              x-text="$store.app.wsConnected ? 'live' : 'offline'"></span>
+    </div>
+
+    <div class="drawer-body" x-show="$store.app.drawerOpen" x-data="transferDrawer()">
+        <div class="drawer-section">
+            <h4>Active</h4>
+            <template x-for="t in $store.app.activeTransfers()" :key="t.id">
+                <div class="transfer-card">
+                    <div class="transfer-card-head">
+                        <span class="badge" :class="'proto-' + t.protocol" x-text="t.protocol.toUpperCase()"></span>
+                        <span class="transfer-id" x-text="shortId(t.id)"></span>
+                        <span class="transfer-state" x-text="t.state"></span>
+                        <span class="transfer-files">
+                            <span x-text="t.filesDone + ' / ' + t.totalFiles + ' files'"></span>
+                        </span>
+                        <span class="transfer-actions">
+                            <button class="btn small" x-show="t.state === 'running'" @click="pause(t)">Pause</button>
+                            <button class="btn small" x-show="t.state === 'paused'"  @click="resume(t)">Resume</button>
+                            <button class="btn small danger" x-show="t.state !== 'completed' && t.state !== 'cancelled' && t.state !== 'failed'"
+                                    @click="cancel(t)">Cancel</button>
+                        </span>
+                    </div>
+                    <div class="progressbar">
+                        <div class="progressbar-fill"
+                             :style="'width:' + percent(t) + '%'"></div>
+                    </div>
+                    <div class="transfer-stats">
+                        <span x-text="formatBytes(t.bytesDone) + ' / ' + formatBytes(t.totalBytes)"></span>
+                        <span class="dot">&middot;</span>
+                        <span x-text="formatBps(t.currentThroughputBps) + ' now'"></span>
+                        <span class="dot">&middot;</span>
+                        <span x-text="formatBps(t.avgThroughputBps) + ' avg'"></span>
+                        <span class="dot">&middot;</span>
+                        <span x-text="'ETA ' + formatEta(t)"></span>
+                    </div>
+                    <div class="current-file"
+                         x-show="t.currentFiles && t.currentFiles.length"
+                         x-text="currentFileLabel(t)"></div>
+                </div>
+            </template>
+            <div class="drawer-empty" x-show="$store.app.activeTransfers().length === 0">No active transfers.</div>
+        </div>
+
+        <div class="drawer-section">
+            <div class="drawer-section-head">
+                <h4>Completed</h4>
+                <button class="btn ghost small"
+                        @click="$store.app.clearCompleted()"
+                        x-show="$store.app.completedTransfers().length > 0">Clear completed</button>
+            </div>
+            <template x-for="t in $store.app.completedTransfers()" :key="t.id">
+                <div class="transfer-card done" :class="'state-' + t.state">
+                    <div class="transfer-card-head">
+                        <span class="badge" :class="'proto-' + t.protocol" x-text="t.protocol.toUpperCase()"></span>
+                        <span class="transfer-id" x-text="shortId(t.id)"></span>
+                        <span class="transfer-state" x-text="t.state"></span>
+                        <span class="transfer-files" x-text="t.filesDone + ' / ' + t.totalFiles + ' files'"></span>
+                        <span class="transfer-actions">
+                            <button class="btn small ghost" @click="$store.app.dismiss(t.id)">Dismiss</button>
+                        </span>
+                    </div>
+                    <div class="transfer-stats">
+                        <span x-text="formatBytes(t.totalBytes)"></span>
+                        <span class="dot">&middot;</span>
+                        <span x-text="formatBps(t.avgThroughputBps) + ' avg'"></span>
+                        <span class="dot">&middot;</span>
+                        <span x-text="'duration ' + formatDuration(t.totalDurationMs)"></span>
+                        <span class="dot" x-show="t.failureReason">&middot;</span>
+                        <span x-show="t.failureReason" class="failure" x-text="t.failureReason"></span>
+                    </div>
+                </div>
+            </template>
+            <div class="drawer-empty" x-show="$store.app.completedTransfers().length === 0">No completed transfers yet.</div>
+        </div>
+    </div>
+</aside>
+
+</body>
+</html>
