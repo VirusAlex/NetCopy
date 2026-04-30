@@ -10,6 +10,12 @@ document.addEventListener('alpine:init', () => {
         localOk: false,
         peerOk: false,
         hostname: '',
+        // TCP blob ports learned from /api/peer/info on each side. 0 means
+        // "TCP server disabled or not yet known"; protocol=tcp transfers
+        // need a non-zero source-side port.
+        localTcpPort: 0,
+        peerTcpPort: 0,
+        peerHostname: null,
 
         // ---- transfers + ws ---------------------------------------------
         transfers: [],          // [{ id, state, protocol, bytesDone, totalBytes, ... }]
@@ -44,16 +50,20 @@ document.addEventListener('alpine:init', () => {
         },
 
         async checkLocal() {
-            // /api/health returns ok regardless of token. We check an
-            // authed endpoint to verify the token actually works.
+            // /api/health returns ok regardless of token. /api/peer/info is
+            // behind the auth filter and also returns the local TCP port,
+            // which we need later for protocol=tcp transfers initiated from
+            // this side.
             try {
-                const r = await fetch('/api/browse-local?root=0&path=', {
+                const r = await fetch('/api/peer/info', {
                     headers: { 'X-NetCopy-Token': this.localToken }
                 });
                 this.localOk = r.ok;
                 if (r.ok) {
+                    const info = await r.json();
+                    this.localTcpPort = info.tcpPort || 0;
+                    this.hostname = info.hostname || this.hostname;
                     this.openWs();
-                    // browser.js subscribes to a refresh signal
                     document.dispatchEvent(new CustomEvent('netcopy:local-ready'));
                 }
             } catch (_) {
@@ -68,11 +78,14 @@ document.addEventListener('alpine:init', () => {
             }
             localStorage.setItem('netcopy.peerUrl', this.peerUrl);
             try {
-                const r = await fetch(this.normalisedPeerUrl() + '/api/browse?root=0&path=', {
+                const r = await fetch(this.normalisedPeerUrl() + '/api/peer/info', {
                     headers: { 'X-NetCopy-Token': this.peerToken }
                 });
                 this.peerOk = r.ok;
                 if (r.ok) {
+                    const info = await r.json();
+                    this.peerTcpPort = info.tcpPort || 0;
+                    this.peerHostname = info.hostname || null;
                     document.dispatchEvent(new CustomEvent('netcopy:peer-ready'));
                 }
             } catch (_) {

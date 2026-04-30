@@ -96,7 +96,17 @@ public final class ProgressWebSocket {
         ws.onClose(ctx -> onClose(ctx));
         ws.onError(ctx -> {
             Throwable err = ctx.error();
-            if (err != null) {
+            if (err == null) return;
+            // Idle-timeout disconnects are routine: the browser tab keeps the
+            // socket open, but if the user is just looking at the panel
+            // without active transfers there is nothing to send for ages, and
+            // Jetty trips its idle deadline. The UI reconnects with backoff,
+            // so this is informational — not WARN-worthy.
+            String msg = err.getClass().getSimpleName();
+            if (msg.contains("Timeout") || msg.contains("Idle")) {
+                log.debug("ws/progress idle timeout on session {} (client will reconnect)",
+                          ctx.sessionId());
+            } else {
                 log.warn("ws/progress error on session {}: {}", ctx.sessionId(), err.toString());
             }
         });

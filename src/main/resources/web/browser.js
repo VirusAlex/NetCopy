@@ -196,10 +196,29 @@ function dualBrowser() {
                 // 2. POST /api/transfers on the *target* (the host that
                 //    receives bytes). The target host pulls from the
                 //    source identified by sourcePeerUrl/sourcePeerToken.
+                //
+                // For protocol=tcp we also need to tell the target which
+                // TCP port the source's BlobTcpServer is listening on
+                // (the source's HTTP URL doesn't carry that). If direction
+                // is toLocal, source is the peer, so we send peerTcpPort;
+                // toPeer means source is us, so we send our localTcpPort.
+                // For protocol=http the field is ignored on the backend.
+                const sourceTcpPort = (m.direction === 'toLocal')
+                    ? (store.peerTcpPort || 0)
+                    : (store.localTcpPort || 0);
+
+                if (m.protocol === 'tcp' && !sourceTcpPort) {
+                    throw new Error('selected TCP protocol but the source-side '
+                        + 'TCP port is not known (server has it disabled, or peer info '
+                        + 'hasn\'t loaded). Pick HTTP, or restart the server with '
+                        + '--tcp-port <port>.');
+                }
+
                 const transferReq = {
                     sourcePeerUrl: buildOnPeer ? store.normalisedPeerUrl()
                                                : window.location.origin,
                     sourcePeerToken: buildOnPeer ? store.peerToken : store.localToken,
+                    sourcePeerTcpPort: sourceTcpPort,
                     manifestId: manifest.manifestId,
                     protocol: m.protocol,
                     targetRootIdx: targetEntry.idx,
