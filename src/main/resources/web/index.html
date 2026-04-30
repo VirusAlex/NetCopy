@@ -376,6 +376,15 @@
                         <span class="transfer-state" x-text="t.state"></span>
                         <span class="transfer-files" x-text="t.filesDone + ' / ' + t.totalFiles + ' files'"></span>
                         <span class="transfer-actions">
+                            <!--
+                                Resume in the Completed section covers cancelled / failed —
+                                neither is truly terminal as long as the sidecar is on disk.
+                                'completed' (the success outcome) intentionally has no Resume:
+                                there's nothing to redo.
+                            -->
+                            <button class="btn small"
+                                    x-show="t.state === 'cancelled' || t.state === 'failed'"
+                                    @click="resume(t)">Resume</button>
                             <button class="btn small ghost" @click="$store.app.dismiss(t.id)">Dismiss</button>
                         </span>
                     </div>
