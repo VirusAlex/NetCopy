@@ -1,8 +1,34 @@
 /* NetCopy - dual-pane file browser. Each panel is an independent
- * navigator over either the local /api/browse-local or the peer
- * /api/browse endpoint. The Copy buttons open the transfer modal,
- * implemented as part of the same Alpine component because it shares
- * state (selection + roots) with the panels.
+ * navigator that lists BOTH the host's shared roots (read-only export
+ * surface, served by /api/browse) and its receive roots (writable
+ * incoming surface, served by /api/browse-local). The Copy buttons
+ * open the transfer modal, implemented as part of the same Alpine
+ * component because it shares state (selection + roots) with the
+ * panels.
+ *
+ * Root model
+ * ----------
+ * panel.roots is an array of { kind, idx, name } where:
+ *   - kind: 'shared' | 'receive'
+ *   - idx:  the original index in that kind's list on the host
+ *           (this is what /api/browse and /api/browse-local accept)
+ *   - name: human-readable path returned by the corresponding endpoint
+ *
+ * panel.rootIdx is the index in panel.roots[] (NOT the kind-specific
+ * idx). To talk to the backend we look up roots[rootIdx] and dispatch
+ * by .kind. shared roots are listed first so the dropdown groups them
+ * visually before receive roots.
+ *
+ * Transfer constraints (this PR)
+ * ------------------------------
+ * The /api/manifest endpoint currently always resolves rootIdx through
+ * the shared-roots table on the source side. So for a Copy operation
+ * we require:
+ *   - source root: kind === 'shared' (the read-only export)
+ *   - target root: kind === 'receive' (the writable surface)
+ * The Copy buttons stay disabled if the active root in the source
+ * panel is a receive root, and the modal target dropdown only lists
+ * receive roots from the destination side.
  */
 
 function dualBrowser() {
@@ -16,10 +42,10 @@ function dualBrowser() {
             open: false,
             direction: 'toPeer',     // 'toPeer' | 'toLocal'
             summary: '',
-            sourceRootIdx: 0,
+            sourceRootIdx: 0,        // backend-side shared idx (kind=shared)
             sourcePaths: [],         // relative paths inside source root
-            targetRootIdx: 0,
-            targetRoots: [],
+            targetRootIdx: 0,        // index inside modal.targetRoots[]
+            targetRoots: [],         // [{ kind:'receive', idx, name }, ...]
             targetSubdir: '',
             protocol: 'tcp',
             conflictPolicy: 'skip',
@@ -31,11 +57,12 @@ function dualBrowser() {
         },
 
         init() {
-            // Wire panels to network helpers.
+            // Wire panels to network helpers. Each panel uses a single
+            // fetcher (apiLocal or apiPeer); the panel itself dispatches
+            // between /api/browse (shared) and /api/browse-local
+            // (receive) based on the selected root's kind.
             this.local.fetcher = (path) => Alpine.store('app').apiLocal(path);
             this.peer.fetcher  = (path) => Alpine.store('app').apiPeer(path);
-            this.local.endpoint = '/api/browse-local';
-            this.peer.endpoint  = '/api/browse';
 
             // Refresh on credentials becoming valid.
             document.addEventListener('netcopy:local-ready', () => {
@@ -54,26 +81,64 @@ function dualBrowser() {
         },
 
         canCopyToPeer() {
+            // Source = local panel. Must have a shared root selected
+            // (manifest is built on the source via /api/manifest, which
+            // resolves through sharedRoots).
             return Alpine.store('app').localOk &&
                    Alpine.store('app').peerOk &&
-                   this.local.selection.length > 0;
+                   this.local.selection.length > 0 &&
+                   this._activeKind(this.local) === 'shared' &&
+                   this._hasReceiveRoot(this.peer);
         },
         canCopyToLocal() {
+            // Source = peer panel. Same rule, mirrored.
             return Alpine.store('app').localOk &&
                    Alpine.store('app').peerOk &&
-                   this.peer.selection.length > 0;
+                   this.peer.selection.length > 0 &&
+                   this._activeKind(this.peer) === 'shared' &&
+                   this._hasReceiveRoot(this.local);
+        },
+
+        _activeKind(panel) {
+            const r = panel.roots[panel.rootIdx];
+            return r ? r.kind : null;
+        },
+        _hasReceiveRoot(panel) {
+            return panel.roots.some(r => r.kind === 'receive');
         },
 
         openModal(direction) {
             const src = direction === 'toPeer' ? this.local : this.peer;
             const dst = direction === 'toPeer' ? this.peer  : this.local;
+
+            // Source-side validation: must be a shared root for this PR
+            // (see file header comment about manifest resolution).
+            const srcRoot = src.roots[src.rootIdx];
+            if (!srcRoot || srcRoot.kind !== 'shared') {
+                this.modal.error = 'source must be a shared root (read-only export)';
+                this.modal.direction = direction;
+                this.modal.sourcePaths = [];
+                this.modal.summary = '';
+                this.modal.targetRoots = [];
+                this.modal.targetRootIdx = 0;
+                this.modal.open = true;
+                this.modal.submitting = false;
+                return;
+            }
+
             this.modal.direction = direction;
-            this.modal.sourceRootIdx = src.rootIdx;
+            // Backend rootIdx is the shared-table index, not the
+            // panel.roots[] index.
+            this.modal.sourceRootIdx = srcRoot.idx;
             this.modal.sourcePaths = src.selectedRelPaths();
             this.modal.summary = `${this.modal.sourcePaths.length} item(s) from ` +
-                                 (src.roots[src.rootIdx] || 'root#' + src.rootIdx);
-            this.modal.targetRootIdx = dst.rootIdx;
-            this.modal.targetRoots = dst.roots.slice();
+                                 (srcRoot.name || 'root#' + srcRoot.idx) +
+                                 ' (shared)';
+
+            // Target dropdown: receive roots only.
+            this.modal.targetRoots = dst.roots.filter(r => r.kind === 'receive');
+            this.modal.targetRootIdx = 0;
+
             const today = new Date().toISOString().slice(0, 10);
             this.modal.targetSubdir = `from-${Alpine.store('app').hostname || 'host'}/${today}`;
             this.modal.overwriteConfirm = false;
@@ -90,6 +155,8 @@ function dualBrowser() {
             const m = this.modal;
             if (m.submitting) return false;
             if (!m.sourcePaths.length) return false;
+            if (!m.targetRoots.length) return false;
+            if (m.targetRootIdx < 0 || m.targetRootIdx >= m.targetRoots.length) return false;
             if (m.conflictPolicy === 'overwrite' && !m.overwriteConfirm) return false;
             if (!m.fileParallelism || m.fileParallelism < 1) return false;
             if (!m.chunksPerFile || m.chunksPerFile < 1) return false;
@@ -102,6 +169,13 @@ function dualBrowser() {
             m.submitting = true;
             m.error = null;
             try {
+                // Resolve target backend idx (kind=receive guaranteed
+                // because targetRoots is filtered).
+                const targetEntry = m.targetRoots[m.targetRootIdx];
+                if (!targetEntry || targetEntry.kind !== 'receive') {
+                    throw new Error('target must be a receive root');
+                }
+
                 // 1. Build manifest on the source side.
                 const manifestReq = {
                     rootIdx: m.sourceRootIdx,
@@ -125,7 +199,7 @@ function dualBrowser() {
                     sourcePeerToken: buildOnPeer ? store.peerToken : store.localToken,
                     manifestId: manifest.manifestId,
                     protocol: m.protocol,
-                    targetRootIdx: m.targetRootIdx,
+                    targetRootIdx: targetEntry.idx,
                     targetSubdir: m.targetSubdir,
                     conflictPolicy: m.conflictPolicy,
                     parallelism: {
@@ -159,15 +233,24 @@ function dualBrowser() {
                 m.submitting = false;
             }
         },
+
+        // Dropdown label helper (used from index.html).
+        rootLabel(r) {
+            if (!r) return '';
+            const tag = r.kind === 'shared' ? '  (shared, r/o)' : '  (receive)';
+            return (r.name || `root#${r.idx}`) + tag;
+        },
     };
 }
 
 function makePanel(side) {
     return {
         side,
-        endpoint: '',
         fetcher: null,
+        // roots: [{ kind:'shared'|'receive', idx:Number, name:String }, ...]
+        // shared first, then receive.
         roots: [],
+        // Index into roots[] (NOT the backend-side idx).
         rootIdx: 0,
         path: '',
         crumbs: [],
@@ -181,32 +264,66 @@ function makePanel(side) {
         },
 
         async discoverRoots() {
-            // We don't have a /api/peer/info contract guaranteed yet, so
-            // probe rootIdx=0..7 and keep what answers 200. This avoids
-            // hardcoding labels.
-            const found = [];
+            // We don't have a /api/peer/info contract yet, so probe
+            // rootIdx=0..7 against both /api/browse (shared) and
+            // /api/browse-local (receive) and keep what answers 200.
+            // shared roots are emitted first so they group at the top
+            // of the dropdown.
+            const shared = await this._probeKind('shared', '/api/browse');
+            const receive = await this._probeKind('receive', '/api/browse-local');
+
+            // Try to keep the user's prior selection across re-discover
+            // (e.g. token rotation). Match by (kind, idx) first.
+            const prev = this.roots[this.rootIdx];
+            const next = shared.concat(receive);
+            this.roots = next.length ? next : [];
+
+            if (prev) {
+                const keep = this.roots.findIndex(r => r.kind === prev.kind && r.idx === prev.idx);
+                this.rootIdx = keep >= 0 ? keep : 0;
+            } else {
+                this.rootIdx = 0;
+            }
+        },
+
+        async _probeKind(kind, endpoint) {
+            const out = [];
             for (let i = 0; i < 8; i++) {
                 try {
-                    const r = await this.fetcher(`${this.endpoint}?root=${i}&path=`);
-                    if (r && (r.root || r.rootIdx === i)) {
-                        found.push(r.root || `root#${i}`);
+                    const r = await this.fetcher(`${endpoint}?root=${i}&path=`);
+                    // Endpoints respond with { root, entries, ... }.
+                    // Treat any 2xx with a recognisable shape as "this
+                    // root exists".
+                    if (r && (r.root || r.rootIdx === i || Array.isArray(r.entries))) {
+                        out.push({
+                            kind,
+                            idx: i,
+                            name: r.root || `root#${i}`,
+                        });
                     } else {
                         break;
                     }
                 } catch (e) {
-                    // first failure terminates probing.
+                    // First failure (typically 404 "no such root")
+                    // terminates probing for this kind.
                     break;
                 }
             }
-            this.roots = found.length ? found : ['root#0'];
-            if (this.rootIdx >= this.roots.length) this.rootIdx = 0;
+            return out;
         },
 
         async refresh() {
             this.loading = true;
             this.error = null;
             try {
-                const url = `${this.endpoint}?root=${this.rootIdx}&path=${encodeURIComponent(this.path)}`;
+                const r = this.roots[this.rootIdx];
+                if (!r) {
+                    this.entries = [];
+                    this.crumbs = [];
+                    return;
+                }
+                const endpoint = r.kind === 'shared' ? '/api/browse' : '/api/browse-local';
+                const url = `${endpoint}?root=${r.idx}&path=${encodeURIComponent(this.path)}`;
                 const data = await this.fetcher(url);
                 this.entries = (data && data.entries) ? data.entries.slice() : [];
                 this.entries.sort((a, b) => {
@@ -229,6 +346,14 @@ function makePanel(side) {
 
         _key(e)               { return e.type + ':' + e.name; },
         _keyByName(name, t)   { return t + ':' + name; },
+
+        // Called from the root <select> @change handler. Switching
+        // roots resets path and selection (different mountpoint).
+        onRootChange() {
+            this.path = '';
+            this.selection = [];
+            this.refresh();
+        },
 
         goPath(p) {
             this.path = p || '';

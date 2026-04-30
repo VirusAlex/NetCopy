@@ -69,9 +69,12 @@
     <section class="panel">
         <div class="panel-header">
             <span class="panel-title">Local</span>
-            <select class="select" x-model.number="local.rootIdx" @change="local.refresh()">
-                <template x-for="(r, i) in local.roots" :key="i">
-                    <option :value="i" x-text="r"></option>
+            <select class="select"
+                    x-model.number="local.rootIdx"
+                    @change="local.onRootChange()"
+                    title="Shared roots are read-only export surfaces; receive roots are writable inboxes.">
+                <template x-for="(r, i) in local.roots" :key="r.kind + ':' + r.idx">
+                    <option :value="i" x-text="rootLabel(r)"></option>
                 </template>
             </select>
         </div>
@@ -135,19 +138,22 @@
         <button class="btn copy-btn"
                 :disabled="!canCopyToPeer()"
                 @click="openModal('toPeer')"
-                title="Copy from local to peer">Copy &rarr;</button>
+                title="Copy selection from local to peer. Requires a shared root selected on the left and at least one receive root on the peer.">Copy &rarr;</button>
         <button class="btn copy-btn"
                 :disabled="!canCopyToLocal()"
                 @click="openModal('toLocal')"
-                title="Copy from peer to local">&larr; Copy</button>
+                title="Copy selection from peer to local. Requires a shared root selected on the right and at least one receive root on the local side.">&larr; Copy</button>
     </div>
 
     <section class="panel">
         <div class="panel-header">
             <span class="panel-title">Peer</span>
-            <select class="select" x-model.number="peer.rootIdx" @change="peer.refresh()">
-                <template x-for="(r, i) in peer.roots" :key="i">
-                    <option :value="i" x-text="r"></option>
+            <select class="select"
+                    x-model.number="peer.rootIdx"
+                    @change="peer.onRootChange()"
+                    title="Shared roots are read-only export surfaces; receive roots are writable inboxes.">
+                <template x-for="(r, i) in peer.roots" :key="r.kind + ':' + r.idx">
+                    <option :value="i" x-text="rootLabel(r)"></option>
                 </template>
             </select>
         </div>
@@ -231,11 +237,16 @@
 
                 <div class="modal-row">
                     <span class="field-label">Target root</span>
-                    <select class="select" x-model.number="modal.targetRootIdx">
-                        <template x-for="(r, i) in modal.targetRoots" :key="i">
-                            <option :value="i" x-text="r"></option>
+                    <select class="select"
+                            x-model.number="modal.targetRootIdx"
+                            title="Receive roots only - this is where files will be written.">
+                        <template x-for="(r, i) in modal.targetRoots" :key="r.kind + ':' + r.idx">
+                            <option :value="i" x-text="r.name"></option>
                         </template>
                     </select>
+                    <span class="hint" x-show="modal.targetRoots.length === 0">
+                        No receive roots configured on the destination.
+                    </span>
                 </div>
 
                 <fieldset class="modal-group">
