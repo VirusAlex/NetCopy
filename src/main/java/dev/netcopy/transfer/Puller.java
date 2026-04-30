@@ -7,7 +7,6 @@ import dev.netcopy.fs.ConflictResolver;
 import dev.netcopy.fs.SafeFileOps;
 import dev.netcopy.hash.HashCache;
 import dev.netcopy.hash.HashMismatchException;
-import dev.netcopy.hash.Xxh3Hasher;
 import dev.netcopy.progress.ProgressBus;
 import dev.netcopy.progress.ProgressEvent;
 import dev.netcopy.state.JobState;
@@ -682,14 +681,27 @@ final class Puller {
     }
 
     /**
-     * Streams every byte of {@code partial} through XXH3-128. Used as the "expected" hash supplied
-     * to {@link FileFinalizer}: the manifest does not carry a full-file hash, so the chunk-level
-     * hashes (verified during pull) provide integrity, and FileFinalizer's own pass acts as a
-     * defense-in-depth re-read.
+     * Streams every byte of {@code partial} through SHA-256 and returns the 32-byte digest.
+     * Used as the "expected" hash supplied to {@link FileFinalizer}: chunk-level XXH3-128
+     * hashes verify each chunk on arrival, and this full-file pass acts as defense-in-depth
+     * against post-fsync corruption (silent disk errors between chunk fsync and finalize).
+     *
+     * <p>SHA-256 not XXH3-128 because the project's {@code Xxh3Hasher} buffers every byte into
+     * a {@code ByteArrayOutputStream} — designed for ≤ 32 MiB chunks per its own javadoc — and
+     * the {@code zero-allocation-hashing} library doesn't expose a streaming xxh128 API. A
+     * 24 GiB file blows past Java's ~2 GiB array size limit and trips an OutOfMemoryError
+     * during finalize. {@link java.security.MessageDigest} is built into the JDK, has a true
+     * streaming API, and is more than fast enough for a defense-in-depth check.
      */
     private static byte[] hashFile(Path partial) throws IOException {
+        java.security.MessageDigest md;
+        try {
+            md = java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            // SHA-256 is mandated by every Java SE platform; this can't happen on a real JVM.
+            throw new IllegalStateException("SHA-256 missing from JDK", e);
+        }
         try (FileChannel ch = FileChannel.open(partial, StandardOpenOption.READ)) {
-            Xxh3Hasher hasher = new Xxh3Hasher();
             ByteBuffer buf = ByteBuffer.allocate(256 * 1024);
             while (true) {
                 buf.clear();
@@ -697,10 +709,10 @@ final class Puller {
                 if (n < 0) break;
                 if (n == 0) continue;
                 buf.flip();
-                hasher.update(buf);
+                md.update(buf);
             }
-            return hasher.digest();
         }
+        return md.digest();
     }
 
     private static long computeAlreadyDoneBytes(Manifest.Entry entry, Sidecar sidecar) {
