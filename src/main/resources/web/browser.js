@@ -315,6 +315,32 @@ function dualBrowser() {
             const tag = r.kind === 'shared' ? '  (shared, r/o)' : '  (receive)';
             return (r.name || `root#${r.idx}`) + tag;
         },
+
+        /**
+         * Cross-panel file-match indicator for row highlighting (v0.3.2). Returns one of:
+         *   'match-same'       — file with the same (name, size, mtime) exists on the
+         *                        OTHER panel's current view  → subtle green tint
+         *   'match-mtime-diff' — same (name, size) but different mtime → subtle yellow
+         *                        tint (might still be the same content, but copy time
+         *                        differed; hash check would settle it definitively)
+         *   null               — no useful match, no highlight
+         *
+         * Only same-directory comparison: a file at /share/Movies/big.mkv on the left
+         * is NOT matched against /incoming/big.mkv on the right unless both panels are
+         * navigated to the matching directory. Dirs are never highlighted.
+         *
+         * @param side  'local' | 'peer' — which panel the row belongs to
+         * @param e     entry being rendered
+         */
+        matchClass(side, e) {
+            if (!e || e.type !== 'file') return null;
+            const other = side === 'local' ? this.peer : this.local;
+            if (!other) return null;
+            const m = other.fileMatch(e.name);
+            if (!m) return null;
+            if (m.size !== e.size) return null;
+            return (m.mtime === e.mtime) ? 'match-same' : 'match-mtime-diff';
+        },
     };
 }
 
@@ -582,6 +608,26 @@ function makePanel(side) {
         },
         allSelected() {
             return this.entries.length > 0 && this.selection.length === this.entries.length;
+        },
+
+        // Lazy index over file-type entries by name, used by dualBrowser.matchClass
+        // to highlight cross-panel matches (v0.3.2). Rebuilt on the first lookup
+        // after this.entries is replaced — `_indexedEntries` is the identity guard.
+        // O(N) build, O(1) lookups thereafter; a typical render with 200 files in
+        // each panel does one rebuild per panel and 200 lookups per side, so
+        // sub-millisecond.
+        _fileIndex: null,
+        _indexedEntries: null,
+        fileMatch(name) {
+            if (this._fileIndex == null || this._indexedEntries !== this.entries) {
+                const idx = new Map();
+                for (const e of this.entries) {
+                    if (e && e.type === 'file') idx.set(e.name, e);
+                }
+                this._fileIndex = idx;
+                this._indexedEntries = this.entries;
+            }
+            return this._fileIndex.get(name) || null;
         },
 
         selectedRelPaths() {
