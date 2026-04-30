@@ -1,6 +1,10 @@
 package dev.netcopy.state;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonValue;
 import dev.netcopy.fs.ConflictPolicy;
+
+import java.util.Locale;
 
 /**
  * Persisted job descriptor. One JSON file per job lives in
@@ -32,9 +36,39 @@ public record JobState(
     Long totalDurationMs,
     Long avgThroughputBps
 ) {
-    public enum Direction { INBOUND, OUTBOUND }
+    // ---- Enum wire format -------------------------------------------------------
+    //
+    // Each enum below uses @JsonValue + @JsonCreator to serialise/deserialise as
+    // lowercase ("running", "tcp") rather than the Java constant name ("RUNNING",
+    // "TCP"). This matches data-formats.md and, more importantly, matches what
+    // the Web UI expects: the JS code does `t.state === 'running'`, not
+    // `=== 'RUNNING'`. Serialising the bare enum name leaves the UI seeing every
+    // transfer as still in 'planned' state and never marking it active.
+    //
+    // The JsonCreator accepts case-insensitively so JSON written by older versions
+    // (uppercase) can still be read back during a rolling upgrade.
 
-    public enum BlobProtocol { HTTP, TCP }
+    public enum Direction {
+        INBOUND, OUTBOUND;
+        @JsonValue public String wire() { return name().toLowerCase(Locale.ROOT); }
+        @JsonCreator public static Direction parse(String s) {
+            return valueOf(s.toUpperCase(Locale.ROOT));
+        }
+    }
 
-    public enum JobLifecycle { PLANNED, RUNNING, PAUSED, COMPLETED, FAILED, CANCELLED }
+    public enum BlobProtocol {
+        HTTP, TCP;
+        @JsonValue public String wire() { return name().toLowerCase(Locale.ROOT); }
+        @JsonCreator public static BlobProtocol parse(String s) {
+            return valueOf(s.toUpperCase(Locale.ROOT));
+        }
+    }
+
+    public enum JobLifecycle {
+        PLANNED, RUNNING, PAUSED, COMPLETED, FAILED, CANCELLED;
+        @JsonValue public String wire() { return name().toLowerCase(Locale.ROOT); }
+        @JsonCreator public static JobLifecycle parse(String s) {
+            return valueOf(s.toUpperCase(Locale.ROOT));
+        }
+    }
 }

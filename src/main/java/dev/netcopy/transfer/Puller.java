@@ -138,6 +138,8 @@ final class Puller {
 
     /** Main entry point. Runs synchronously on the calling thread (a virtual thread from {@link TransferEngine}). */
     void run() {
+        log.info("puller.run: starting job {} (protocol={}, peer={}, tcpPort={})",
+                 jobInitial.id(), jobInitial.protocol(), jobInitial.peerUrl(), jobInitial.peerTcpPort());
         Manifest manifest;
         try {
             manifest = mapper.readValue(jobInitial.manifestJson(), Manifest.class);
@@ -149,6 +151,8 @@ final class Puller {
                 "manifest_unreadable", e.getMessage()));
             return;
         }
+        log.info("job {} manifest parsed: {} entries, {} bytes total",
+                 jobInitial.id(), manifest.entries().size(), manifest.totalBytes());
 
         JobState job = persistTerminal(jobInitial, JobState.JobLifecycle.RUNNING);
         bus.publish(new ProgressEvent.TransferStarted(
@@ -157,6 +161,7 @@ final class Puller {
         BlobPuller puller;
         try {
             puller = createBlobPuller(job);
+            log.info("job {} blob puller created ({})", job.id(), puller.getClass().getSimpleName());
         } catch (RuntimeException ex) {
             log.error("job {} cannot create blob puller: {}", job.id(), ex.toString());
             persistTerminal(job, JobState.JobLifecycle.FAILED);
@@ -354,6 +359,10 @@ final class Puller {
 
     private void pullFile(JobState job, Manifest manifest, Manifest.Entry entry,
                           BlobPuller puller, Path targetBase) throws IOException, InterruptedException {
+
+        log.info("job {} pullFile: relPath={} size={} chunks={}",
+                 job.id(), entry.relPath(), entry.size(),
+                 entry.chunks() != null ? entry.chunks().size() : 0);
 
         Path targetAbs = targetBase.resolve(entry.relPath()).normalize();
         Path parent = targetAbs.getParent();
