@@ -19,8 +19,9 @@ NetCopy is **not**:
   bearer token,
 - a backup tool — there is no scheduling, snapshotting, or retention.
 
-Tested on Linux. Runs on macOS and Windows too; see [Known issues](#known-issues)
-for platform caveats.
+Linux is the only platform under CI and the only one we ship release images
+for. The pure-Java parts run on macOS and Windows too, but a few platform
+quirks aren't tested on every commit — see [Known issues](#known-issues).
 
 ## Quick start
 
@@ -145,40 +146,71 @@ NetCopy splits cleanly into a **control plane** and a **data plane**.
 |     |          |                            |  data  |     |          |                            |
 |  HttpPuller  TcpPuller  (port 7778 server)  |<------>|  HttpPuller  TcpPuller  (port 7778 server)  |
 |     |          |                            |        |     |          |                            |
-|  SidecarStore (data.partial + chunks.bitmap + meta.json)                                            |
+|  SidecarStore (data.partial + chunks.bitmap + chunks.hashes + meta.json)                            |
 |  JsonJobStore (<state-dir>/jobs/<id>.json)                                                          |
 +---------------------------------------------+         +---------------------------------------------+
 ```
 
 **Control plane (HTTP + WebSocket via Javalin, port 7777):**
 
-- `GET /api/health` — liveness probe (no auth).
-- `GET /api/browse` — list a directory under one of the peer's `--shared-root`s.
-- `POST /api/manifest` — ask the peer to plan a transfer; returns a
-  `manifestId` plus a flat list of files, sizes, mtimes, and chunk plans.
-- `POST /api/transfers` — start a job locally that will pull a manifest from
-  a remote peer. Persists a `JobState` in `<state-dir>/jobs/<id>.json`.
-- `GET /api/transfers/{id}` — poll job state.
-- `WS /ws/progress` — live `ProgressEvent`s (subscribed per `transferId`).
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /api/health` | no | Liveness probe (open). |
+| `GET /api/peer/info` | yes | Peer self-description: hostname, version, TCP blob port, root counts. |
+| `GET /api/browse?root=&path=` | yes | List a directory under a `--shared-root`. |
+| `GET /api/browse-local?root=&path=` | yes | Same shape, rooted under a `--receive-root` (UI uses it for the target panel). |
+| `POST /api/browse/stats` | yes | Recursive file count + byte total per path; powers the selection-stats footer. |
+| `POST /api/manifest` | yes | Plan a transfer. Returns the full manifest (entries, sizes, mtimes, chunk plans, `manifestId`). |
+| `POST /api/manifest/register` | yes | Re-register a previously-issued manifest (used by the puller after a source-side restart). |
+| `GET /api/blob/{manifestId}/{fileId}` | yes | HTTP data-plane: file bytes (with `Range` support, `X-Chunk-Hash` response header). |
+| `GET /api/hash/{manifestId}/{fileId}` | yes | Lazy XXH3-128 of a manifest entry; returns `202` while computing. |
+| `POST /api/transfers` | yes | Start a job (target host pulls from a remote source). |
+| `GET /api/transfers` | yes | List status snapshots (newest first). |
+| `GET /api/transfers/{id}` | yes | Single status snapshot, including per-file table and per-chunk metrics. |
+| `POST /api/transfers/{id}/{pause,resume,cancel}` | yes | Lifecycle controls. |
+| `DELETE /api/transfers/{id}` | yes | Dismiss a terminal-state job from the persistent store. |
+| `POST /api/relay/push` | yes | "Push from here to peer" — proxies `POST /api/transfers` to the peer using its token. |
+| `GET /api/metrics` | yes | Host metrics (CPU/RAM/disk/GC, top threads) + per-server serve metrics. |
+| `WS /ws/progress` | yes | Live `ProgressEvent` stream (subscribe per transfer or wildcard). |
 
 **Data plane (two interchangeable protocols):**
 
 - `GET /api/blob/{manifestId}/{fileId}` with HTTP `Range` headers, served by
   Javalin via `FileChannel.transferTo`.
 - A custom binary TCP protocol on port 7778: framed `[len:u32][type:u8][payload]`
-  with `HELLO`/`REQUEST`/`DATA_HEAD`/`DATA`/`DATA_END`/`ERR`/`BYE`. Designed to
-  reuse one connection across many `pullChunk` calls and avoid HTTP parsing
-  overhead at the price of a more interesting wire format.
+  with `HELLO` / `REQUEST` / `DATA_HEAD` / `DATA` / `DATA_END` / `DATA_END_V2`
+  (xxh3 trailer, single-pass; v0.3.0+) / `ERR` / `BYE`. Designed to reuse one
+  connection across many `pullChunk` calls and avoid HTTP parsing overhead at
+  the price of a more interesting wire format.
 
 The protocol is selected per job at start time. See
-[docs/protocol-comparison.md](docs/protocol-comparison.md) for benchmarks.
+[docs/protocol-comparison.md](docs/protocol-comparison.md) for design notes.
 
 **State and resume:**
 
 - Each in-progress target file owns a sidecar directory `<file>.netcopy/`
-  containing `data.partial` (sparse, written at offsets), `meta.json`
-  (size, mtime, chunk plan), and `chunks.bitmap` (1 bit per chunk, set after
-  the chunk is downloaded **and** its xxh3-128 hash verified).
+  containing four files:
+  - `data.partial` — sparse, pre-allocated to the final size, written via
+    positional FileChannel writes;
+  - `meta.json` — immutable per-file descriptor (relPath, size, sourceMtime,
+    chunk plan, `schemaVersion`);
+  - `chunks.bitmap` — one bit per chunk, set after the chunk's bytes are
+    fsynced **and** its **xxh3-128** chunk-level hash matches what the source
+    advertised on the wire;
+  - `chunks.hashes` — fixed-size array of XXH3-128 digests (16 bytes per
+    chunk), positionally written as each chunk completes. Used by the
+    selective re-verify path on full-file hash mismatch so resume re-pulls
+    only the corrupted chunks instead of the whole file.
+- Hashing has two layers:
+  - **Per-chunk** verification (and the on-the-wire `X-Chunk-Hash` /
+    `DATA_END_V2`) is **XXH3-128** — fast, ~10 GB/s on x86, allocates a small
+    per-chunk buffer.
+  - **Full-file finalize** is **SHA-256** in 256 KiB strides. Streaming
+    XXH3-128 in this codebase buffers all bytes into a `ByteArrayOutputStream`
+    that overflows the array-size limit on multi-GiB files — SHA-256 streams
+    cleanly via `MessageDigest.update`. The resulting digest lives in the
+    JSON's `hashHex` field for v0.x wire-format stability (the field name
+    will change in a future major bump).
 - After all chunks are verified, `FileFinalizer` rehashes the whole file and
   atomic-renames `data.partial` to the final target path.
 - A job's overall state lives in `<state-dir>/jobs/<id>.json` (one JSON per
