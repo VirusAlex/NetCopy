@@ -258,12 +258,26 @@ final class Puller {
 
         long durationMs = meter.durationMs();
         long avg = meter.avgBps();
+        // Resume that finishes without pulling any new bytes (everything was already in the
+        // bitmap; the run only re-hashed and renamed) leaves the meter empty: durationMs == 0,
+        // avg == 0. Persisting those would clobber whatever this transfer measured in earlier
+        // sessions — the UI would then show "0 B/s avg" on a card that finished at full speed
+        // before. Preserve the previous values in that case.
+        long persistDuration = durationMs;
+        long persistAvg = avg;
+        if (persistAvg == 0L && job.avgThroughputBps() != null && job.avgThroughputBps() > 0L) {
+            persistAvg = job.avgThroughputBps();
+        }
+        if (persistDuration == 0L && job.totalDurationMs() != null && job.totalDurationMs() > 0L) {
+            persistDuration = job.totalDurationMs();
+        }
         switch (outcome) {
             case COMPLETED -> {
-                JobState finalJob = withCompletion(job, durationMs, avg);
+                JobState finalJob = withCompletion(job, persistDuration, persistAvg);
                 jobStore.save(finalJob);
                 bus.publish(new ProgressEvent.TransferCompleted(
-                    job.id(), System.currentTimeMillis(), durationMs, avg, protocolWireName(job.protocol())));
+                    job.id(), System.currentTimeMillis(),
+                    persistDuration, persistAvg, protocolWireName(job.protocol())));
             }
             case PAUSED -> {
                 persistTerminal(job, JobState.JobLifecycle.PAUSED);
