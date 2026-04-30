@@ -1,17 +1,37 @@
 package dev.netcopy;
 
+import dev.netcopy.config.PathResolver;
 import dev.netcopy.config.RuntimeConfig;
+import dev.netcopy.config.TokenGate;
+import dev.netcopy.hash.HashCache;
+import dev.netcopy.progress.InMemoryProgressBus;
+import dev.netcopy.progress.ProgressBus;
+import dev.netcopy.server.BlobHttpRoutes;
+import dev.netcopy.server.BrowseRoutes;
+import dev.netcopy.server.HashRoutes;
+import dev.netcopy.server.ManifestRegistry;
+import dev.netcopy.server.ManifestRoutes;
+import dev.netcopy.server.ProgressWebSocket;
+import dev.netcopy.server.tcp.BlobTcpServer;
+import dev.netcopy.transfer.ManifestPlanner;
+import dev.netcopy.util.ByteUnits;
 import io.javalin.Javalin;
+import io.javalin.http.HttpStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @Command(
     name = "netcopy",
@@ -22,6 +42,9 @@ import java.util.concurrent.Callable;
 public final class App implements Callable<Integer> {
 
     private static final Logger log = LoggerFactory.getLogger(App.class);
+
+    /** Endpoints that bypass the token-auth filter (liveness probes, static UI, WS handshake). */
+    private static final Set<String> AUTH_BYPASS = Set.of("/api/health", "/");
 
     @Option(names = "--bind", description = "HTTP bind address (default: ${DEFAULT-VALUE}).")
     String bind = "0.0.0.0";
@@ -88,19 +111,88 @@ public final class App implements Callable<Integer> {
         );
 
         log.info("Starting NetCopy on {}:{} (tcp blob: {})", config.bind(), config.port(),
-                 config.tcpPort() > 0 ? config.tcpPort() : "disabled");
+                 config.tcpPort() > 0 ? String.valueOf(config.tcpPort()) : "disabled");
+
+        // ---- Service composition ---------------------------------------------------------------
+
+        TokenGate tokenGate = new TokenGate(effectiveToken);
+        PathResolver resolver = new PathResolver(toPaths(config.sharedRoots()), toPaths(config.receiveRoots()));
+        HashCache hashCache = new HashCache();
+        ProgressBus progressBus = new InMemoryProgressBus();
+        ManifestRegistry manifestRegistry = new ManifestRegistry();
+        ExecutorService backgroundExec = Executors.newVirtualThreadPerTaskExecutor();
+
+        ManifestPlanner.PlanConfig planConfig = new ManifestPlanner.PlanConfig(
+            ByteUnits.parse(config.chunkSize()),
+            ByteUnits.parse(config.largeThreshold()),
+            ByteUnits.parse(config.chunkSizeLarge()),
+            config.followSymlinks()
+        );
+
+        // ---- Javalin (control plane: GUI, REST, WS) --------------------------------------------
 
         Javalin app = Javalin.create(cfg -> {
             cfg.showJavalinBanner = false;
-        }).get("/api/health", ctx -> ctx.json(java.util.Map.of(
+        });
+
+        // Auth filter for /api/* (except whitelist) and /ws/* — must run before route handlers.
+        app.before(ctx -> {
+            String path = ctx.path();
+            boolean needsAuth = (path.startsWith("/api/") && !AUTH_BYPASS.contains(path))
+                || path.startsWith("/ws/");
+            if (!needsAuth) return;
+            String supplied = ctx.header("X-NetCopy-Token");
+            if (supplied == null) {
+                // Fallback for WebSocket clients that cannot set custom headers in the browser.
+                supplied = ctx.queryParam("token");
+            }
+            if (!tokenGate.matches(supplied)) {
+                ctx.status(HttpStatus.UNAUTHORIZED).result("unauthorized");
+                ctx.skipRemainingHandlers();
+            }
+        });
+
+        app.get("/api/health", ctx -> ctx.json(java.util.Map.of(
             "status", "ok",
             "version", versionString(),
             "host", System.getProperty("user.name", "unknown")
         )));
 
+        BrowseRoutes.register(app, resolver);
+        ManifestRoutes.register(app, resolver, manifestRegistry, planConfig);
+        BlobHttpRoutes.register(app, resolver, manifestRegistry::get);
+        HashRoutes.register(app, resolver, manifestRegistry, hashCache, backgroundExec);
+        ProgressWebSocket.register(app, progressBus);
+
         app.start(config.bind(), config.port());
 
-        Runtime.getRuntime().addShutdownHook(new Thread(app::stop, "netcopy-shutdown"));
+        // ---- Custom TCP data plane (optional) --------------------------------------------------
+
+        BlobTcpServer tcpServer = null;
+        if (config.tcpPort() > 0) {
+            tcpServer = new BlobTcpServer(config.bind(), config.tcpPort(), tokenGate, resolver,
+                                          manifestRegistry::get);
+            try {
+                tcpServer.start();
+            } catch (java.io.IOException e) {
+                log.error("Failed to start TCP blob server on {}:{}: {}",
+                          config.bind(), config.tcpPort(), e.toString());
+                return 1;
+            }
+            log.info("TCP blob server listening on {}:{}", config.bind(), tcpServer.boundPort());
+        }
+
+        // ---- Shutdown hook ----------------------------------------------------------------------
+
+        BlobTcpServer tcpServerForShutdown = tcpServer;
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try { app.stop(); } catch (Exception ignored) {}
+            if (tcpServerForShutdown != null) {
+                try { tcpServerForShutdown.close(); } catch (Exception ignored) {}
+            }
+            try { manifestRegistry.close(); } catch (Exception ignored) {}
+            backgroundExec.shutdownNow();
+        }, "netcopy-shutdown"));
 
         try {
             Thread.currentThread().join();
@@ -108,6 +200,10 @@ public final class App implements Callable<Integer> {
             Thread.currentThread().interrupt();
         }
         return 0;
+    }
+
+    private static List<Path> toPaths(List<String> raw) {
+        return raw.stream().map(Paths::get).toList();
     }
 
     private static String generateToken() {
