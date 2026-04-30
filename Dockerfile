@@ -18,11 +18,13 @@ LABEL org.opencontainers.image.description="Fast multi-stream file transfer betw
 LABEL org.opencontainers.image.source="https://github.com/VirusAlex/NetCopy"
 LABEL org.opencontainers.image.licenses="NOASSERTION"
 
-# Run as an unprivileged user. Numeric uid:gid lets a host bind-mount with
-# matching ownership without needing user-namespace remapping. The default
-# 1000:1000 happens to match most desktop Debian installs.
-RUN groupadd --system --gid 1000 netcopy \
- && useradd  --system --uid 1000 --gid 1000 --home /var/lib/netcopy \
+# Run as an unprivileged user. uid:gid 10001 is high enough not to collide
+# with the base image's pre-existing accounts (eclipse-temurin:25-jre-noble
+# already ships a uid:1000 'ubuntu' user). On a host bind-mount you can
+# either chown the host dir to 10001 or run the container with
+# `docker run --user $(id -u):$(id -g)` to override it.
+RUN groupadd --system --gid 10001 netcopy \
+ && useradd  --system --uid 10001 --gid 10001 --home /var/lib/netcopy \
              --shell /usr/sbin/nologin netcopy \
  && mkdir -p /var/lib/netcopy \
              /share \
