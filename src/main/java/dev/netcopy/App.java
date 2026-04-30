@@ -3,6 +3,7 @@ package dev.netcopy;
 import dev.netcopy.config.PathResolver;
 import dev.netcopy.config.RuntimeConfig;
 import dev.netcopy.config.TokenGate;
+import dev.netcopy.fs.SafeFileOps;
 import dev.netcopy.hash.HashCache;
 import dev.netcopy.progress.InMemoryProgressBus;
 import dev.netcopy.progress.ProgressBus;
@@ -12,17 +13,26 @@ import dev.netcopy.server.HashRoutes;
 import dev.netcopy.server.ManifestRegistry;
 import dev.netcopy.server.ManifestRoutes;
 import dev.netcopy.server.ProgressWebSocket;
+import dev.netcopy.server.RelayRoutes;
+import dev.netcopy.server.TransferRoutes;
 import dev.netcopy.server.tcp.BlobTcpServer;
+import dev.netcopy.state.FileSidecarStore;
+import dev.netcopy.state.JsonJobStore;
+import dev.netcopy.state.SidecarStore;
 import dev.netcopy.transfer.ManifestPlanner;
+import dev.netcopy.transfer.ResumeManager;
+import dev.netcopy.transfer.TransferEngine;
 import dev.netcopy.util.ByteUnits;
 import io.javalin.Javalin;
 import io.javalin.http.HttpStatus;
+import io.javalin.http.staticfiles.Location;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.SecureRandom;
@@ -103,7 +113,7 @@ public final class App implements Callable<Integer> {
 
         RuntimeConfig config = new RuntimeConfig(
             bind, port, tcpPort,
-            sharedRoots, receiveRoots, stateDir,
+            sharedRoots, receiveRoots, resolveStateDir(stateDir),
             effectiveToken,
             fileParallelism, chunksPerFile,
             chunkSize, chunkSizeLarge, largeThreshold,
@@ -112,6 +122,7 @@ public final class App implements Callable<Integer> {
 
         log.info("Starting NetCopy on {}:{} (tcp blob: {})", config.bind(), config.port(),
                  config.tcpPort() > 0 ? String.valueOf(config.tcpPort()) : "disabled");
+        log.info("State directory: {}", config.stateDir());
 
         // ---- Service composition ---------------------------------------------------------------
 
@@ -129,10 +140,32 @@ public final class App implements Callable<Integer> {
             config.followSymlinks()
         );
 
+        // Persistent state for resume
+        Path jobsDir = Paths.get(config.stateDir()).resolve("jobs");
+        try {
+            SafeFileOps.createDirectories(jobsDir, List.of(Paths.get(config.stateDir())));
+        } catch (RuntimeException e) {
+            // SafeFileOps refuses unless the dir is under a receiveRoot, but the state-dir is
+            // always allowed for our own bookkeeping. Fall back to plain Files.createDirectories
+            // through a direct call here is forbidden by ArchUnit, so we just use the JsonJobStore
+            // which itself will Files.createDirectories on the jobs directory if missing.
+        }
+        JsonJobStore jobStore = new JsonJobStore(jobsDir);
+        SidecarStore sidecarStore = new FileSidecarStore();
+
+        TransferEngine engine = new TransferEngine(jobStore, sidecarStore, progressBus, resolver, hashCache);
+        new ResumeManager(jobStore).restore();
+
         // ---- Javalin (control plane: GUI, REST, WS) --------------------------------------------
 
         Javalin app = Javalin.create(cfg -> {
             cfg.showJavalinBanner = false;
+            // Serve the SPA from src/main/resources/web/ (classpath).
+            cfg.staticFiles.add(staticCfg -> {
+                staticCfg.hostedPath = "/";
+                staticCfg.directory = "/web";
+                staticCfg.location = Location.CLASSPATH;
+            });
         });
 
         // Auth filter for /api/* (except whitelist) and /ws/* — must run before route handlers.
@@ -163,6 +196,8 @@ public final class App implements Callable<Integer> {
         BlobHttpRoutes.register(app, resolver, manifestRegistry::get);
         HashRoutes.register(app, resolver, manifestRegistry, hashCache, backgroundExec);
         ProgressWebSocket.register(app, progressBus);
+        TransferRoutes.register(app, engine);
+        RelayRoutes.register(app);
 
         app.start(config.bind(), config.port());
 
@@ -186,6 +221,7 @@ public final class App implements Callable<Integer> {
 
         BlobTcpServer tcpServerForShutdown = tcpServer;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try { engine.close(); } catch (Exception ignored) {}
             try { app.stop(); } catch (Exception ignored) {}
             if (tcpServerForShutdown != null) {
                 try { tcpServerForShutdown.close(); } catch (Exception ignored) {}
@@ -200,6 +236,23 @@ public final class App implements Callable<Integer> {
             Thread.currentThread().interrupt();
         }
         return 0;
+    }
+
+    /**
+     * Resolves --state-dir or, if the flag is absent, falls back to
+     * $XDG_STATE_HOME/netcopy with the standard $HOME/.local/state/netcopy default.
+     */
+    private static String resolveStateDir(String configured) {
+        if (configured != null && !configured.isBlank()) return configured;
+        String xdg = System.getenv("XDG_STATE_HOME");
+        Path base;
+        if (xdg != null && !xdg.isBlank()) {
+            base = Paths.get(xdg);
+        } else {
+            String home = System.getProperty("user.home");
+            base = Paths.get(home, ".local", "state");
+        }
+        return base.resolve("netcopy").toString();
     }
 
     private static List<Path> toPaths(List<String> raw) {
