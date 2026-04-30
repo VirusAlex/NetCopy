@@ -6,6 +6,7 @@ import dev.netcopy.config.PathResolver;
 import dev.netcopy.fs.ConflictPolicy;
 import dev.netcopy.hash.HashCache;
 import dev.netcopy.progress.ProgressBus;
+import dev.netcopy.state.ChunkBitmap;
 import dev.netcopy.state.FileSidecarStore;
 import dev.netcopy.state.JobState;
 import dev.netcopy.state.JobStore;
@@ -15,6 +16,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -398,21 +401,36 @@ public final class TransferEngine implements AutoCloseable {
             avgBps = h.puller.avgThroughputBps();
         }
 
+        // Resolve the target base once per buildStatus so the per-file sidecar lookup below
+        // doesn't repeat the work. Failures (rootIdx out of range, traversal-rejected subdir,
+        // etc.) leave it null — we then skip the sidecar fallback entirely and the UI sees the
+        // old 0-bytes behaviour, which is at least not wrong.
+        Path targetBase = resolveTargetBaseQuietly(job);
+
         List<FileStatus> files = new ArrayList<>(manifest.entries().size());
         for (Manifest.Entry e : manifest.entries()) {
             if (e.type() != Manifest.EntryType.FILE) continue;
             Puller.FileProgress fp = liveFiles.get(e.id());
             String state = (fp != null) ? fp.state() : initialFileState(job);
             String hash = (fp != null) ? fp.hashHex() : null;
-            // For terminal-COMPLETED jobs whose handle has been removed, fp is null but the file
-            // is on disk; report bytesDone == size so the UI shows 100% progress.
             long bytesDone;
             if (fp != null) {
+                // Live puller is the source of truth — its fileProgress.bytesDone is updated
+                // per-frame by the BlobPuller's bytesObserver, so this captures real-time work.
                 bytesDone = fp.bytesDone();
             } else if ("done".equals(state) || "skipped".equals(state)) {
                 bytesDone = e.size();
             } else {
-                bytesDone = 0L;
+                // No live handle — typical after a JVM restart on a paused/cancelled/failed job.
+                // Reconstruct progress from the on-disk sidecar bitmap so the UI doesn't show 0/N
+                // for transfers that already have most of the bytes saved. An absent sidecar
+                // could mean (a) the file finished and was atomically renamed (final file is on
+                // disk), or (b) the file never started. Distinguish via Files.exists on the
+                // final target.
+                bytesDone = readDoneBytesFromDisk(targetBase, e);
+                if (bytesDone == e.size() && bytesDone > 0L) {
+                    state = "done";
+                }
             }
             files.add(new FileStatus(e.id(), e.relPath(), e.size(), bytesDone, state, hash));
 
@@ -437,6 +455,75 @@ public final class TransferEngine implements AutoCloseable {
             case COMPLETED -> "done";
             case CANCELLED, FAILED, PAUSED, PLANNED, RUNNING -> "pending";
         };
+    }
+
+    /**
+     * Returns the {@code receiveRoots[targetRootIdx] / targetSubdir} base directory under which
+     * the puller writes incoming files, or {@code null} if it can't be resolved (bad rootIdx,
+     * traversal-rejected subdir, etc). Quiet helper used by status snapshots — failures here
+     * mean we silently skip the sidecar-bitmap fallback rather than fail the whole snapshot.
+     */
+    private Path resolveTargetBaseQuietly(JobState job) {
+        try {
+            Path receiveRoot = resolver.receiveRoot(job.targetRootIdx());
+            return (job.targetSubdir() == null || job.targetSubdir().isEmpty())
+                ? receiveRoot
+                : resolver.resolve(receiveRoot, job.targetSubdir());
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Best-effort progress reconstruction from the on-disk sidecar bitmap, used for jobs whose
+     * live puller is gone (paused / cancelled / failed jobs after a JVM restart). The bitmap
+     * always reflects only chunks that have been fsynced AND verified, so summing the bits is
+     * a correct lower bound on bytes already on disk.
+     *
+     * <p>Order of resolution:
+     * <ol>
+     *   <li>If the final file already exists at the target path, the previous run completed and
+     *       atomically renamed — report 100%.</li>
+     *   <li>Else if the sidecar's {@code chunks.bitmap} is readable, sum the byte lengths of
+     *       chunks whose bit is set.</li>
+     *   <li>Else 0 (file never started).</li>
+     * </ol>
+     *
+     * <p>Returns 0 on any I/O failure rather than throwing — a status snapshot must never crash.
+     */
+    private static long readDoneBytesFromDisk(Path targetBase, Manifest.Entry e) {
+        if (targetBase == null) return 0L;
+        Path targetAbs;
+        try {
+            targetAbs = targetBase.resolve(e.relPath()).normalize();
+        } catch (RuntimeException ex) {
+            return 0L;
+        }
+        if (Files.exists(targetAbs) && Files.isRegularFile(targetAbs)) {
+            // Final file is on disk — sidecar is gone (cleaned up after rename).
+            return e.size();
+        }
+        Path bitmapFile = targetAbs.resolveSibling(targetAbs.getFileName().toString() + ".netcopy")
+                                   .resolve("chunks.bitmap");
+        if (!Files.isRegularFile(bitmapFile)) {
+            return 0L;
+        }
+        try {
+            // ChunkBitmap.load reads the file inside try-with-resources and returns a bitmap
+            // whose backing channel is unopened — we only call get() below, never flush(), so
+            // there's no channel to close on this path.
+            ChunkBitmap bm = ChunkBitmap.load(bitmapFile, e.chunks().size());
+            long sum = 0L;
+            for (SidecarStore.Chunk c : e.chunks()) {
+                if (bm.get(c.idx())) {
+                    sum += c.len();
+                }
+            }
+            return Math.min(sum, e.size());
+        } catch (RuntimeException ignored) {
+            // Malformed bitmap, mismatched chunk count, etc. — fall back to "no progress".
+            return 0L;
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
