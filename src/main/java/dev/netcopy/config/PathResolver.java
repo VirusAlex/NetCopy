@@ -61,6 +61,14 @@ public final class PathResolver {
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(userPath, "userPath");
 
+        // Defense-in-depth: explicit reject of NUL bytes. The JDK's syscall layer rejects them
+        // anyway (linux open(2) returns ENOENT, Windows returns ERROR_INVALID_NAME), but a fast
+        // upfront 400 here keeps NUL-poisoned paths out of logs / error messages and closes the
+        // door on JNI-style code paths that might bypass the syscall check.
+        if (userPath.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("userPath contains a NUL byte");
+        }
+
         Path absRoot = root.toAbsolutePath().normalize();
 
         // Strip a single leading "/" so that "/foo" is treated as "foo" relative to root,

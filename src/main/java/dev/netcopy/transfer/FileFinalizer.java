@@ -21,9 +21,16 @@ import java.util.Objects;
  *
  * <p>Given a fully-pulled {@link Sidecar} (every chunk written and fsynced into
  * {@code data.partial}), this class verifies that the on-disk bytes hash to the expected
- * full-file XXH3-128 digest, atomically renames {@code data.partial} into its final target via
+ * full-file SHA-256 digest, atomically renames {@code data.partial} into its final target via
  * {@link SafeFileOps#atomicRename(Path, Path, ConflictPolicy)}, and then deletes the sidecar
  * directory and its contents.
+ *
+ * <p>Algorithm note: per-chunk verification on the wire uses XXH3-128 (fast, allocates a small
+ * buffer per chunk). Full-file finalization uses SHA-256 because the project's streaming-XXH3
+ * helper buffers all bytes into a {@code ByteArrayOutputStream} (designed for &lt;= 32 MiB
+ * chunks) and overflows Java's array-size limit on multi-GiB files. The
+ * {@code FinalizeResult.hashHex} field is therefore a 64-char SHA-256 hex string despite its
+ * historic name — the name was kept for wire-format stability in the v0.x line.
  *
  * <p>Whitelisting: this class is one of the few production classes allowed to call
  * {@link Files#delete(Path)} (see {@code dev.netcopy.ArchitectureTest.FILE_MUTATION_WHITELIST}).
@@ -55,7 +62,7 @@ public final class FileFinalizer {
      * Verifies, renames and cleans up.
      *
      * <ol>
-     *   <li>Streams every byte of {@code sidecar.partial()} through a fresh XXH3-128 hasher in
+     *   <li>Streams every byte of {@code sidecar.partial()} through a fresh SHA-256 digest in
      *       256 KiB chunks.</li>
      *   <li>Compares the result to {@code expectedFileHash} via
      *       {@link ChunkVerifier#verify(byte[], byte[])} (constant-time). On mismatch a
@@ -77,8 +84,9 @@ public final class FileFinalizer {
      *                         {@link dev.netcopy.fs.ConflictResolver}); otherwise the rename will
      *                         fail with {@link java.nio.file.FileAlreadyExistsException}.
      * @param policy           conflict policy applied to the final rename only.
-     * @param expectedFileHash the XXH3-128 digest the partial is expected to produce, in canonical
-     *                         16-byte form (high half first, low half second, big-endian).
+     * @param expectedFileHash the SHA-256 digest the partial is expected to produce, 32 bytes.
+     *                         (Despite the historic XXH3-128 contract docs, the implementation has
+     *                         used SHA-256 since v0.2.x — see the class javadoc.)
      * @throws HashMismatchException if the on-disk hash does not match {@code expectedFileHash}.
      * @throws IOException           for I/O errors while reading the partial or cleaning up.
      */
@@ -168,7 +176,10 @@ public final class FileFinalizer {
     /**
      * Outcome of a successful {@link #finalize}.
      *
-     * @param hashHex  lower-case hex of the verified XXH3-128 digest (32 chars).
+     * @param hashHex  lower-case hex of the verified SHA-256 digest (64 chars). The field name
+     *                 retains its original "hashHex" identifier for wire-format stability in
+     *                 the v0.x JSON contract; consumers should treat it as opaque or, if they
+     *                 care about algorithm, see the class javadoc.
      * @param size     file size in bytes — copied from {@code sidecar.meta().size()}.
      * @param target   final on-disk path the partial was renamed onto.
      */

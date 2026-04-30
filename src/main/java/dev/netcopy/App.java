@@ -191,8 +191,11 @@ public final class App implements Callable<Integer> {
             // to not get in its way.
             if ("OPTIONS".equalsIgnoreCase(ctx.method().name())) return;
             String supplied = ctx.header("X-NetCopy-Token");
-            if (supplied == null) {
-                // Fallback for WebSocket clients that cannot set custom headers in the browser.
+            if (supplied == null && path.startsWith("/ws/")) {
+                // Browsers can't set custom headers on the WebSocket handshake, so the WS
+                // route accepts ?token=... as a fallback. Deliberately scoped to /ws/* —
+                // letting REST routes accept the token in the query string would leak it
+                // into proxy / browser-history / Apache-style access logs.
                 supplied = ctx.queryParam("token");
             }
             if (!tokenGate.matches(supplied)) {

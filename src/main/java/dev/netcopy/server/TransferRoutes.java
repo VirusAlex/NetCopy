@@ -115,6 +115,20 @@ public final class TransferRoutes {
             }
         }
 
+        // Backend gate for OVERWRITE. The UI requires the user to tick an "I understand this
+        // destroys files" checkbox before submit (see web/index.html). Without ALSO enforcing
+        // the same flag here, any scripted client (a curl, a misbehaving second tab, an
+        // /api/relay/push from a peer) could request OVERWRITE and silently destroy files in
+        // the receive root — turning the UI gate into security theater.
+        if (conflictPolicy == ConflictPolicy.OVERWRITE) {
+            JsonNode ack = root.get("acknowledgeOverwrite");
+            if (ack == null || !ack.isBoolean() || !ack.asBoolean()) {
+                badRequest(ctx, "conflictPolicy=overwrite requires "
+                    + "\"acknowledgeOverwrite\": true in the request body");
+                return;
+            }
+        }
+
         int fileParallelism = 4;
         int chunksPerFile = 8;
         JsonNode parallelism = root.get("parallelism");

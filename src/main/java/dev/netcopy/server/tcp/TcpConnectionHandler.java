@@ -235,9 +235,31 @@ final class TcpConnectionHandler {
             return;
         }
 
+        // Verify the resolved absPath is a regular file via NOFOLLOW_LINKS — combined with the
+        // ManifestRoutes.handleRegister symlink-traversal guard this stops an authenticated
+        // peer from causing the source to read out-of-root content via a symlink that lives
+        // anywhere along the path. We do the check here too because the manifest could have
+        // come in via /api/manifest (planner) which also doesn't follow symlinks but the entry
+        // could be stale if the FS changed since planning.
+        try {
+            java.nio.file.attribute.BasicFileAttributes attrs = java.nio.file.Files.readAttributes(
+                absPath, java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) {
+                FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
+                    "not a regular file: " + entry.relPath()));
+                return;
+            }
+        } catch (IOException ioe) {
+            FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
+                "file missing on disk: " + entry.relPath()));
+            return;
+        }
+
         metrics.enterInFlight();
         long[] streamTimings = new long[2]; // [readNanos, writeNanos] — out-param hack
-        try (FileChannel fc = FileChannel.open(absPath, StandardOpenOption.READ)) {
+        try (FileChannel fc = FileChannel.open(absPath, StandardOpenOption.READ,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             if (negotiatedVer >= 2) {
                 // Single-pass: stream and hash in one walk over the bytes. DataHead's xxh3
                 // is zeroed (receiver ignores it on v2), real hash goes in DataEndV2.
