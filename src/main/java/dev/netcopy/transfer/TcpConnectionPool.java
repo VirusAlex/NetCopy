@@ -61,6 +61,16 @@ final class TcpConnectionPool implements AutoCloseable {
     private int live;
     private boolean closed;
 
+    /** Last observed acquire wait time (nanos), exposed for the puller's metrics so it can
+     *  attribute "we wait for a free socket" time separately from wire/fsync. Each acquire
+     *  call atomically writes here on success; readers see the most-recent value. */
+    private final java.util.concurrent.atomic.AtomicLong lastAcquireWaitNanos =
+        new java.util.concurrent.atomic.AtomicLong();
+
+    public long lastAcquireWaitNanos() {
+        return lastAcquireWaitNanos.get();
+    }
+
     TcpConnectionPool(String peerHost, int peerPort, String token, int poolSize) {
         if (peerHost == null || peerHost.isEmpty()) {
             throw new IllegalArgumentException("peerHost must be non-empty");
@@ -90,6 +100,7 @@ final class TcpConnectionPool implements AutoCloseable {
      * ceiling; otherwise blocks until another caller releases or discards a connection.
      */
     SocketChannel acquire() throws IOException {
+        long startNanos = System.nanoTime();
         lock.lock();
         try {
             while (true) {
@@ -98,6 +109,7 @@ final class TcpConnectionPool implements AutoCloseable {
                 }
                 SocketChannel sc = idle.pollFirst();
                 if (sc != null) {
+                    lastAcquireWaitNanos.set(System.nanoTime() - startNanos);
                     return sc;
                 }
                 if (live < poolSize) {
@@ -106,7 +118,9 @@ final class TcpConnectionPool implements AutoCloseable {
                     live++;
                     lock.unlock();
                     try {
-                        return openAndHandshake();
+                        SocketChannel fresh = openAndHandshake();
+                        lastAcquireWaitNanos.set(System.nanoTime() - startNanos);
+                        return fresh;
                     } catch (IOException | RuntimeException e) {
                         // Connect/handshake failed — release the slot we reserved.
                         lock.lock();

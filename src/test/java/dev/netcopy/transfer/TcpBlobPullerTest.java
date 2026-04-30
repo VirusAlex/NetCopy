@@ -102,7 +102,7 @@ class TcpBlobPullerTest {
     void pullChunk_writesBytesAndReturnsHash() throws IOException {
         try (TcpBlobPuller puller = newPuller(2)) {
             byte[] hash = puller.pullChunk(
-                manifestId.toString(), "f1", 0L, sourceContents.length, partialChannel);
+                manifestId.toString(), "f1", 0L, sourceContents.length, partialChannel, () -> {});
 
             assertEquals(16, hash.length, "xxh3-128 digest must be 16 bytes");
 
@@ -121,7 +121,7 @@ class TcpBlobPullerTest {
             long length = 600_000L;
 
             byte[] hash = puller.pullChunk(
-                manifestId.toString(), "f1", offset, length, partialChannel);
+                manifestId.toString(), "f1", offset, length, partialChannel, () -> {});
 
             byte[] expected = new byte[(int) length];
             System.arraycopy(sourceContents, (int) offset, expected, 0, (int) length);
@@ -136,7 +136,7 @@ class TcpBlobPullerTest {
     void pullChunk_zeroLength_writesNoBytes() throws IOException {
         try (TcpBlobPuller puller = newPuller(1)) {
             byte[] hash = puller.pullChunk(
-                manifestId.toString(), "f1", 0L, 0L, partialChannel);
+                manifestId.toString(), "f1", 0L, 0L, partialChannel, () -> {});
 
             // Hash of empty range = digest of an empty Xxh3Hasher.
             byte[] expectedHash = new Xxh3Hasher().digest();
@@ -152,7 +152,7 @@ class TcpBlobPullerTest {
                 long offset = i * 10_000L;
                 long length = 5_000L;
                 byte[] hash = puller.pullChunk(
-                    manifestId.toString(), "f1", offset, length, partialChannel);
+                    manifestId.toString(), "f1", offset, length, partialChannel, () -> {});
 
                 byte[] expected = new byte[(int) length];
                 System.arraycopy(sourceContents, (int) offset, expected, 0, (int) length);
@@ -175,7 +175,7 @@ class TcpBlobPullerTest {
                     futures.add(exec.submit(() -> {
                         latch.await();
                         byte[] hash = puller.pullChunk(
-                            manifestId.toString(), "f1", offset, length, partialChannel);
+                            manifestId.toString(), "f1", offset, length, partialChannel, () -> {});
                         byte[] expected = new byte[(int) length];
                         System.arraycopy(sourceContents, (int) offset, expected, 0, (int) length);
                         assertArrayEquals(freshHash(expected), hash);
@@ -211,7 +211,7 @@ class TcpBlobPullerTest {
         try (TcpBlobPuller puller = new TcpBlobPuller(
                 "127.0.0.1", server.boundPort(), "wrong-token", 1)) {
             IOException ex = assertThrows(IOException.class,
-                () -> puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel));
+                () -> puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel, () -> {}));
             // Either rejected at HELLO ("peer rejected HELLO") or as ERR mid-conversation.
             assertNotNull(ex.getMessage());
             String msg = ex.getMessage().toLowerCase();
@@ -224,7 +224,7 @@ class TcpBlobPullerTest {
     void unknownFileId_throwsBlobNotFoundException() {
         try (TcpBlobPuller puller = newPuller(1)) {
             assertThrows(BlobNotFoundException.class,
-                () -> puller.pullChunk(manifestId.toString(), "no-such-id", 0L, 1024L, partialChannel));
+                () -> puller.pullChunk(manifestId.toString(), "no-such-id", 0L, 1024L, partialChannel, () -> {}));
         }
     }
 
@@ -233,7 +233,7 @@ class TcpBlobPullerTest {
         try (TcpBlobPuller puller = newPuller(1)) {
             UUID bogus = UUID.randomUUID();
             assertThrows(BlobNotFoundException.class,
-                () -> puller.pullChunk(bogus.toString(), "f1", 0L, 1024L, partialChannel));
+                () -> puller.pullChunk(bogus.toString(), "f1", 0L, 1024L, partialChannel, () -> {}));
         }
     }
 
@@ -242,7 +242,7 @@ class TcpBlobPullerTest {
         try (TcpBlobPuller puller = newPuller(1)) {
             IOException ex = assertThrows(IOException.class,
                 () -> puller.pullChunk(manifestId.toString(), "f1",
-                    sourceContents.length + 100L, 10L, partialChannel));
+                    sourceContents.length + 100L, 10L, partialChannel, () -> {}));
             assertTrue(ex.getMessage().toLowerCase().contains("bad request"),
                 "unexpected message: " + ex.getMessage());
         }
@@ -252,7 +252,7 @@ class TcpBlobPullerTest {
     void invalidManifestId_throwsIllegalArgumentException() {
         try (TcpBlobPuller puller = newPuller(1)) {
             assertThrows(IllegalArgumentException.class,
-                () -> puller.pullChunk("not-a-uuid", "f1", 0L, 10L, partialChannel));
+                () -> puller.pullChunk("not-a-uuid", "f1", 0L, 10L, partialChannel, () -> {}));
         }
     }
 
@@ -260,8 +260,8 @@ class TcpBlobPullerTest {
     void close_isIdempotentAndDrainsPool() throws IOException {
         TcpBlobPuller puller = newPuller(2);
         // Use both pool slots so they enter the idle queue.
-        puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel);
-        puller.pullChunk(manifestId.toString(), "f1", 1024L, 1024L, partialChannel);
+        puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel, () -> {});
+        puller.pullChunk(manifestId.toString(), "f1", 1024L, 1024L, partialChannel, () -> {});
 
         puller.close();
         // Idempotent — second close is a no-op.
@@ -269,7 +269,7 @@ class TcpBlobPullerTest {
 
         // After close, further pullChunks are rejected with IOException ("connection pool closed").
         IOException ex = assertThrows(IOException.class,
-            () -> puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel));
+            () -> puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel, () -> {}));
         assertTrue(ex.getMessage().toLowerCase().contains("closed"),
             "unexpected message: " + ex.getMessage());
     }
@@ -279,9 +279,9 @@ class TcpBlobPullerTest {
         try (TcpBlobPuller puller = newPuller(1)) {
             // First call fails with BlobNotFound — the connection used is discarded internally.
             assertThrows(BlobNotFoundException.class,
-                () -> puller.pullChunk(manifestId.toString(), "no-such-id", 0L, 1024L, partialChannel));
+                () -> puller.pullChunk(manifestId.toString(), "no-such-id", 0L, 1024L, partialChannel, () -> {}));
             // Second call must succeed with a freshly opened connection.
-            byte[] hash = puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel);
+            byte[] hash = puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, partialChannel, () -> {});
             byte[] expected = new byte[1024];
             System.arraycopy(sourceContents, 0, expected, 0, 1024);
             assertArrayEquals(freshHash(expected), hash);
@@ -292,15 +292,15 @@ class TcpBlobPullerTest {
     void pullChunk_rejectsNullArgs() {
         try (TcpBlobPuller puller = newPuller(1)) {
             assertThrows(IllegalArgumentException.class,
-                () -> puller.pullChunk(null, "f1", 0L, 1024L, partialChannel));
+                () -> puller.pullChunk(null, "f1", 0L, 1024L, partialChannel, () -> {}));
             assertThrows(IllegalArgumentException.class,
-                () -> puller.pullChunk(manifestId.toString(), null, 0L, 1024L, partialChannel));
+                () -> puller.pullChunk(manifestId.toString(), null, 0L, 1024L, partialChannel, () -> {}));
             assertThrows(IllegalArgumentException.class,
-                () -> puller.pullChunk(manifestId.toString(), "f1", -1L, 1024L, partialChannel));
+                () -> puller.pullChunk(manifestId.toString(), "f1", -1L, 1024L, partialChannel, () -> {}));
             assertThrows(IllegalArgumentException.class,
-                () -> puller.pullChunk(manifestId.toString(), "f1", 0L, -1L, partialChannel));
+                () -> puller.pullChunk(manifestId.toString(), "f1", 0L, -1L, partialChannel, () -> {}));
             assertThrows(IllegalArgumentException.class,
-                () -> puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, null));
+                () -> puller.pullChunk(manifestId.toString(), "f1", 0L, 1024L, null, () -> {}));
         }
     }
 

@@ -43,6 +43,12 @@ document.addEventListener('alpine:init', () => {
         // Detail dialog: id of the transfer whose card the user clicked, or null
         // when no dialog is open. Reactive so the modal appears/disappears.
         selectedTransferId: null,
+        // Host-level metrics snapshots from /api/metrics on each side. Only populated
+        // while the detail dialog is open (a 2 s polling loop drives them). Cleared on
+        // closeDetail to avoid memory bloat. Shape: { host: {...}, serve: {...} } or null.
+        localMetrics: null,
+        peerMetrics: null,
+        metricsPollTimer: null,
 
         // ---- init -------------------------------------------------------
         init() {
@@ -454,6 +460,7 @@ document.addEventListener('alpine:init', () => {
         // ---- detail dialog ---------------------------------------------
         async openDetail(id) {
             this.selectedTransferId = id;
+            this._startMetricsPoll();
             const t = this.transfers.find(x => x.id === id);
             if (!t) return;
             // Fetch the full TransferStatus once: backend returns the full per-file
@@ -491,6 +498,43 @@ document.addEventListener('alpine:init', () => {
         },
         closeDetail() {
             this.selectedTransferId = null;
+            this._stopMetricsPoll();
+        },
+
+        // ---- host metrics polling (only while the detail dialog is open) -----
+        // Pulls /api/metrics from local + peer every 2 s and stashes the snapshots
+        // into localMetrics / peerMetrics. The dialog renders both side-by-side so
+        // the user can spot asymmetry (e.g. source CPU pegged but receiver idle ⇒
+        // source-bound; opposite ⇒ receiver-bound; both idle ⇒ network-bound).
+        _startMetricsPoll() {
+            this._stopMetricsPoll();
+            const tick = async () => {
+                if (!this.selectedTransferId) return;  // dialog closed, bail
+                const probes = [];
+                if (this.localToken && this.localOk) {
+                    probes.push(this.apiLocal('/api/metrics')
+                        .then(m => { this.localMetrics = m; })
+                        .catch(() => {}));
+                }
+                if (this.peerToken && this.peerOk) {
+                    probes.push(this.apiPeer('/api/metrics')
+                        .then(m => { this.peerMetrics = m; })
+                        .catch(() => {}));
+                }
+                await Promise.all(probes);
+                if (this.selectedTransferId) {
+                    this.metricsPollTimer = setTimeout(tick, 2000);
+                }
+            };
+            tick();
+        },
+        _stopMetricsPoll() {
+            if (this.metricsPollTimer) {
+                clearTimeout(this.metricsPollTimer);
+                this.metricsPollTimer = null;
+            }
+            this.localMetrics = null;
+            this.peerMetrics = null;
         },
 
         mergeServerTransfers(list, host) {
@@ -593,4 +637,40 @@ function formatEta(t) {
 function shortId(id) {
     if (!id) return '';
     return id.length > 8 ? id.slice(0, 8) : id;
+}
+
+/** Render a duration in ms with adaptive units. Used by the Performance section. */
+function formatMs(ms) {
+    if (ms == null || isNaN(ms)) return '—';
+    if (ms < 1) return '<1 ms';
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    if (ms < 60_000) return (ms / 1000).toFixed(1) + ' s';
+    const m = Math.floor(ms / 60_000);
+    const s = Math.round((ms % 60_000) / 1000);
+    return m + 'm ' + s + 's';
+}
+
+/** Render a 0..1 fraction as a percentage string with 1 decimal. */
+function formatPct(p) {
+    if (p == null || isNaN(p)) return '—';
+    return (p * 100).toFixed(1) + '%';
+}
+
+/** Render a DurationStats snapshot as "p50 / p95 / max". */
+function fmtStats(s) {
+    if (!s) return '—';
+    return 'p50: ' + formatMs(s.p50Ms) +
+           ' · p95: ' + formatMs(s.p95Ms) +
+           ' · max: ' + formatMs(s.maxMs);
+}
+
+/** Compute "wire bytes per second" from a wireTime stats snapshot + per-chunk byte count.
+ *  Useful for the Performance section: if this number is well below the link speed,
+ *  source/fsync is the bottleneck; if it's close to the link, the wire is. */
+function fmtWireRate(stats, bytesPerChunk) {
+    if (!stats || !stats.p50Ms || !bytesPerChunk) return '—';
+    const seconds = stats.p50Ms / 1000;
+    if (seconds <= 0) return '—';
+    const bps = bytesPerChunk / seconds;
+    return formatBytes(bps) + '/s';
 }

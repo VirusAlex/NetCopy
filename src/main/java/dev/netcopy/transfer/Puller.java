@@ -88,6 +88,16 @@ final class Puller {
 
     private final ThroughputMeter meter = new ThroughputMeter();
 
+    /** Per-job timing accumulator surfaced via {@code TransferStatus.metrics} so the UI can
+     *  show "where did the time go" — source latency vs wire vs fsync. */
+    private final dev.netcopy.metrics.ChunkMetrics chunkMetrics = new dev.netcopy.metrics.ChunkMetrics();
+
+    /** Exposed to {@link TransferEngine#buildStatus} via package-private getter; the engine
+     *  inlines a snapshot into {@code TransferStatus.metrics}. */
+    dev.netcopy.metrics.ChunkMetrics chunkMetrics() {
+        return chunkMetrics;
+    }
+
     /** Cadence of {@link ProgressEvent.TransferProgress} ticks (ms). The WebSocket layer caps
      *  per-(session, transferId) forwarding at 200 ms anyway, so 250 ms is a sensible upstream
      *  rate that gives the UI a near-real-time feel without flooding. */
@@ -514,7 +524,8 @@ final class Puller {
                                       List<SidecarStore.Chunk> pending)
         throws IOException, InterruptedException {
 
-        ChunkWorker worker = new ChunkWorker(puller, sidecarStore, bus, meter, job.id(), manifestId);
+        ChunkWorker worker = new ChunkWorker(puller, sidecarStore, bus, meter,
+                                             chunkMetrics, job.id(), manifestId);
 
         ExecutorService chunkExec = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("netcopy-chunk-" + entry.id() + "-", 0L).factory());

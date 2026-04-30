@@ -136,7 +136,8 @@ public final class HttpBlobPuller implements BlobPuller {
     @Override
     public byte[] pullChunk(String manifestId, String fileId,
                             long offset, long length,
-                            FileChannel partialChannel) throws IOException {
+                            FileChannel partialChannel,
+                            Runnable onFirstByte) throws IOException {
         Objects.requireNonNull(manifestId, "manifestId");
         Objects.requireNonNull(fileId, "fileId");
         Objects.requireNonNull(partialChannel, "partialChannel");
@@ -210,7 +211,7 @@ public final class HttpBlobPuller implements BlobPuller {
         // Stream the body into the partial channel and into the hasher in lockstep.
         Xxh3Hasher hasher = new Xxh3Hasher();
         long written = streamBodyToChannel(response.body(), partialChannel, offset, hasher,
-                                           fileId, bytesObserver);
+                                           fileId, bytesObserver, onFirstByte);
         byte[] computed = hasher.digest();
 
         if (length > 0L && written != length) {
@@ -293,15 +294,23 @@ public final class HttpBlobPuller implements BlobPuller {
     private static long streamBodyToChannel(InputStream body, FileChannel partialChannel,
                                             long baseOffset, Xxh3Hasher hasher,
                                             String fileId,
-                                            BiConsumer<String, Long> bytesObserver)
+                                            BiConsumer<String, Long> bytesObserver,
+                                            Runnable onFirstByte)
         throws IOException {
         long written = 0L;
         byte[] buf = new byte[IO_BUFFER_BYTES];
+        boolean firstByteSeen = false;
         try (InputStream in = body) {
             int n;
             while ((n = in.read(buf)) >= 0) {
                 if (n == 0) {
                     continue; // shouldn't happen with InputStream contract, but be defensive
+                }
+                if (!firstByteSeen) {
+                    firstByteSeen = true;
+                    if (onFirstByte != null) {
+                        try { onFirstByte.run(); } catch (RuntimeException ignored) { /* swallow */ }
+                    }
                 }
                 hasher.update(buf, 0, n);
                 // Fire BEFORE positional write so the meter sees wire arrival even if the disk

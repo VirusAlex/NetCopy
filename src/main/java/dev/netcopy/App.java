@@ -14,6 +14,7 @@ import dev.netcopy.server.ManifestRegistry;
 import dev.netcopy.server.ManifestRoutes;
 import dev.netcopy.server.ProgressWebSocket;
 import dev.netcopy.server.RelayRoutes;
+import dev.netcopy.server.MetricsRoutes;
 import dev.netcopy.server.TransferRoutes;
 import dev.netcopy.server.tcp.BlobTcpServer;
 import dev.netcopy.state.FileSidecarStore;
@@ -230,6 +231,21 @@ public final class App implements Callable<Integer> {
         TransferRoutes.register(app, engine);
         RelayRoutes.register(app);
 
+        // Host-level metrics (CPU, memory, disk, GC, top threads). Watched paths cover both
+        // shared roots and receive roots so the disk-free panel reports for every directory the
+        // app writes to or serves from.
+        java.util.List<java.nio.file.Path> watchedPaths = new java.util.ArrayList<>();
+        watchedPaths.addAll(resolver.sharedRoots());
+        watchedPaths.addAll(resolver.receiveRoots());
+        watchedPaths.add(java.nio.file.Paths.get(config.stateDir()));
+        dev.netcopy.metrics.HostMetrics hostMetrics =
+            new dev.netcopy.metrics.HostMetrics(watchedPaths);
+        // ServeMetrics lives on the (optional) TCP server which is created AFTER routes are
+        // wired up, so we hand the route a supplier that resolves lazily.
+        java.util.concurrent.atomic.AtomicReference<dev.netcopy.metrics.ServeMetrics>
+            serveMetricsRef = new java.util.concurrent.atomic.AtomicReference<>();
+        MetricsRoutes.register(app, hostMetrics, serveMetricsRef::get);
+
         app.start(config.bind(), config.port());
 
         // ---- Custom TCP data plane (optional) --------------------------------------------------
@@ -238,6 +254,7 @@ public final class App implements Callable<Integer> {
         if (config.tcpPort() > 0) {
             tcpServer = new BlobTcpServer(config.bind(), config.tcpPort(), tokenGate, resolver,
                                           manifestRegistry::get);
+            serveMetricsRef.set(tcpServer.serveMetrics());
             try {
                 tcpServer.start();
             } catch (java.io.IOException e) {

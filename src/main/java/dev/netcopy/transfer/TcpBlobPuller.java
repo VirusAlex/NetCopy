@@ -92,7 +92,7 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
 
     @Override
     public byte[] pullChunk(String manifestId, String fileId, long offset, long length,
-                            FileChannel partialChannel) throws IOException {
+                            FileChannel partialChannel, Runnable onFirstByte) throws IOException {
         if (manifestId == null) {
             throw new IllegalArgumentException("manifestId must not be null");
         }
@@ -144,6 +144,7 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
 
             Hasher hasher = new Xxh3Hasher();
             long received = 0L;
+            boolean firstByteSeen = false;
             while (true) {
                 Frame next = readNext(sc);
                 if (next instanceof Frame.Data data) {
@@ -152,6 +153,15 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
                             "DATA reqId mismatch: expected=" + reqId + " got=" + data.reqId());
                     }
                     byte[] body = data.bytes();
+                    if (!firstByteSeen && body.length > 0) {
+                        firstByteSeen = true;
+                        // Fire the first-byte fence BEFORE writing/hashing so the metric
+                        // captures pure source-side latency (between our REQUEST and the
+                        // first DATA frame off the wire), not our own per-frame work.
+                        if (onFirstByte != null) {
+                            try { onFirstByte.run(); } catch (RuntimeException ignored) { /* swallow */ }
+                        }
+                    }
                     if (body.length == 0) {
                         continue;
                     }
@@ -208,6 +218,11 @@ public final class TcpBlobPuller implements BlobPuller, AutoCloseable {
     @Override
     public void close() {
         pool.close();
+    }
+
+    @Override
+    public long lastPoolAcquireWaitNanos() {
+        return pool.lastAcquireWaitNanos();
     }
 
     // --------------------------------------------------------------------------------------------

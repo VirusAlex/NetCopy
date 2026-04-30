@@ -3,11 +3,13 @@ package dev.netcopy.transfer;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import dev.netcopy.hash.HashMismatchException;
+import dev.netcopy.metrics.ChunkMetrics;
 import dev.netcopy.progress.ProgressBus;
 import dev.netcopy.progress.ProgressEvent;
 import dev.netcopy.state.Sidecar;
@@ -24,8 +26,9 @@ import dev.netcopy.state.SidecarStore.Chunk;
  *       at the chunk's absolute offset.</li>
  *   <li>Mark the chunk done in the sidecar (this fsyncs the partial range and persists the
  *       bitmap inside {@link SidecarStore#markChunkDone}).</li>
- *   <li>Record the bytes in the {@link ThroughputMeter}.</li>
  *   <li>Publish a {@link ProgressEvent.ChunkCompleted} on the {@link ProgressBus}.</li>
+ *   <li>Feed the per-chunk timing fenceposts into {@link ChunkMetrics} (request → first byte →
+ *       last byte → persisted) so the UI can attribute time to source / wire / fsync phases.</li>
  * </ol>
  *
  * <p><b>Retry policy.</b> {@link IOException} and {@link HashMismatchException} from the puller
@@ -54,19 +57,36 @@ public final class ChunkWorker {
     private final SidecarStore sidecarStore;
     private final ProgressBus bus;
     private final ThroughputMeter meter;
+    private final ChunkMetrics metrics;
     private final String transferId;
     private final String manifestId;
 
+    /**
+     * Legacy 6-arg constructor — uses an internal no-op metrics sink so test callers don't
+     * need to wire one up. Production callers should pass an explicit ChunkMetrics so the
+     * timings actually surface in {@code TransferStatus.metrics}.
+     */
     public ChunkWorker(BlobPuller puller,
                        SidecarStore sidecarStore,
                        ProgressBus bus,
                        ThroughputMeter meter,
                        String transferId,
                        String manifestId) {
+        this(puller, sidecarStore, bus, meter, new ChunkMetrics(), transferId, manifestId);
+    }
+
+    public ChunkWorker(BlobPuller puller,
+                       SidecarStore sidecarStore,
+                       ProgressBus bus,
+                       ThroughputMeter meter,
+                       ChunkMetrics metrics,
+                       String transferId,
+                       String manifestId) {
         this.puller = Objects.requireNonNull(puller, "puller");
         this.sidecarStore = Objects.requireNonNull(sidecarStore, "sidecarStore");
         this.bus = Objects.requireNonNull(bus, "bus");
         this.meter = Objects.requireNonNull(meter, "meter");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.transferId = Objects.requireNonNull(transferId, "transferId");
         this.manifestId = Objects.requireNonNull(manifestId, "manifestId");
     }
@@ -88,44 +108,60 @@ public final class ChunkWorker {
         Chunk chunk = findChunk(s.meta().plan(), chunkIdx);
 
         Throwable lastFailure = null;
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            try {
-                byte[] hash = puller.pullChunk(
-                    manifestId, fileId, chunk.offset(), chunk.len(), s.channel());
-                sidecarStore.markChunkDone(s, chunkIdx, hash);
-                // Throughput is now metered live by the BlobPuller's bytes-observer
-                // (see Puller#createBlobPuller). We used to call meter.onBytes(chunk.len())
-                // once here on success, which made currentBps spike to 32-64 MB/s every
-                // ~40 s and read 0 the rest of the time — fine for avg, useless for the UI.
-                bus.publish(new ProgressEvent.ChunkCompleted(
-                    transferId,
-                    System.currentTimeMillis(),
-                    fileId,
-                    chunkIdx,
-                    chunk.len()));
-                return;
-            } catch (HashMismatchException | IOException e) {
-                lastFailure = e;
-                log.warn("chunk pull failed (attempt {}/{}) fileId={} chunkIdx={} offset={} len={}: {}",
-                    attempt, MAX_ATTEMPTS, fileId, chunkIdx, chunk.offset(), chunk.len(),
-                    e.toString());
-                if (attempt < MAX_ATTEMPTS) {
-                    Thread.sleep(BACKOFF_MS[attempt - 1]);
+        metrics.enterInFlight();
+        try {
+            for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                metrics.incAttempts();
+                if (attempt > 1) metrics.incRetried();
+                long tRequest = System.nanoTime();
+                AtomicLong tFirstByte = new AtomicLong(0L);
+                Runnable onFirstByte = () -> tFirstByte.compareAndSet(0L, System.nanoTime());
+                try {
+                    byte[] hash = puller.pullChunk(
+                        manifestId, fileId, chunk.offset(), chunk.len(), s.channel(), onFirstByte);
+                    long tLastByte = System.nanoTime();
+                    sidecarStore.markChunkDone(s, chunkIdx, hash);
+                    long tPersisted = System.nanoTime();
+                    metrics.recordSuccess(
+                        tRequest, tFirstByte.get(), tLastByte, tPersisted, chunk.len());
+                    long acquireWait = puller.lastPoolAcquireWaitNanos();
+                    if (acquireWait > 0) metrics.recordPoolAcquireWait(acquireWait);
+                    // Throughput is metered live by the BlobPuller's bytes-observer
+                    // (see Puller#createBlobPuller). We used to call meter.onBytes(chunk.len())
+                    // once here on success, which made currentBps spike every ~40 s.
+                    bus.publish(new ProgressEvent.ChunkCompleted(
+                        transferId,
+                        System.currentTimeMillis(),
+                        fileId,
+                        chunkIdx,
+                        chunk.len()));
+                    return;
+                } catch (HashMismatchException | IOException e) {
+                    lastFailure = e;
+                    log.warn("chunk pull failed (attempt {}/{}) fileId={} chunkIdx={} offset={} len={}: {}",
+                        attempt, MAX_ATTEMPTS, fileId, chunkIdx, chunk.offset(), chunk.len(),
+                        e.toString());
+                    if (attempt < MAX_ATTEMPTS) {
+                        Thread.sleep(BACKOFF_MS[attempt - 1]);
+                    }
                 }
             }
-        }
 
-        // All attempts exhausted: propagate the most recent failure preserving its type.
-        if (lastFailure instanceof IOException io) {
-            throw io;
+            metrics.incFailed();
+            // All attempts exhausted: propagate the most recent failure preserving its type.
+            if (lastFailure instanceof IOException io) {
+                throw io;
+            }
+            if (lastFailure instanceof HashMismatchException hm) {
+                throw hm;
+            }
+            // Should never happen — the loop only assigns IOException / HashMismatchException to
+            // lastFailure, and a successful attempt returns directly.
+            throw new IllegalStateException(
+                "ChunkWorker exhausted retries with unexpected failure type", lastFailure);
+        } finally {
+            metrics.exitInFlight();
         }
-        if (lastFailure instanceof HashMismatchException hm) {
-            throw hm;
-        }
-        // Should never happen — the loop only assigns IOException / HashMismatchException to
-        // lastFailure, and a successful attempt returns directly.
-        throw new IllegalStateException(
-            "ChunkWorker exhausted retries with unexpected failure type", lastFailure);
     }
 
     private static Chunk findChunk(List<Chunk> plan, int chunkIdx) {

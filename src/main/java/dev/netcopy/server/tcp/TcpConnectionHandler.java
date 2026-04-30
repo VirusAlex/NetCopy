@@ -66,13 +66,22 @@ final class TcpConnectionHandler {
     private final TokenGate tokens;
     private final PathResolver resolver;
     private final Function<UUID, Optional<Manifest>> manifests;
+    private final dev.netcopy.metrics.ServeMetrics metrics;
 
     TcpConnectionHandler(TokenGate tokens,
                          PathResolver resolver,
                          Function<UUID, Optional<Manifest>> manifests) {
+        this(tokens, resolver, manifests, new dev.netcopy.metrics.ServeMetrics());
+    }
+
+    TcpConnectionHandler(TokenGate tokens,
+                         PathResolver resolver,
+                         Function<UUID, Optional<Manifest>> manifests,
+                         dev.netcopy.metrics.ServeMetrics metrics) {
         this.tokens = tokens;
         this.resolver = resolver;
         this.manifests = manifests;
+        this.metrics = metrics;
     }
 
     /**
@@ -200,20 +209,30 @@ final class TcpConnectionHandler {
             return;
         }
 
+        metrics.enterInFlight();
+        long[] streamTimings = new long[2]; // [readNanos, writeNanos] — out-param hack
+        long hashStart = System.nanoTime();
+        long hashNanos = 0L;
         try (FileChannel fc = FileChannel.open(absPath, StandardOpenOption.READ)) {
             byte[] xxh3 = hashRange(fc, req.offset(), req.length());
+            hashNanos = System.nanoTime() - hashStart;
             FrameCodec.write(client, new Frame.DataHead(req.reqId(), req.length(), xxh3));
-            streamRange(client, fc, req.reqId(), req.offset(), req.length());
+            streamRange(client, fc, req.reqId(), req.offset(), req.length(), streamTimings);
             FrameCodec.write(client, new Frame.DataEnd(req.reqId()));
+            metrics.recordRequest(hashNanos, streamTimings[0], streamTimings[1], req.length());
         } catch (java.nio.file.NoSuchFileException e) {
+            metrics.incError();
             FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_NOT_FOUND,
                 "file missing on disk: " + entry.relPath()));
         } catch (IOException e) {
             // Try to surface the error; if the socket itself is gone the write will throw and
             // we propagate so the outer loop can clean up.
+            metrics.incError();
             log.warn("IO error serving reqId={} fileId={}", req.reqId(), req.fileId(), e);
             FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_INTERNAL,
                 "io error: " + e.getClass().getSimpleName()));
+        } finally {
+            metrics.exitInFlight();
         }
     }
 
@@ -267,18 +286,23 @@ final class TcpConnectionHandler {
      * reference once the frame is written).
      */
     private static void streamRange(SocketChannel client, FileChannel fc, int reqId,
-                                    long offset, long length) throws IOException {
+                                    long offset, long length,
+                                    long[] outReadAndWriteNanos) throws IOException {
         if (length == 0) {
             return;
         }
         ByteBuffer buf = ByteBuffer.allocate(DATA_CHUNK_BYTES);
         long remaining = length;
         long pos = offset;
+        long readNanosTotal = 0L;
+        long writeNanosTotal = 0L;
         while (remaining > 0) {
             int wanted = (int) Math.min(buf.capacity(), remaining);
             buf.clear();
             buf.limit(wanted);
+            long t0 = System.nanoTime();
             int got = fc.read(buf, pos);
+            readNanosTotal += System.nanoTime() - t0;
             if (got < 0) {
                 throw new EOFException("unexpected EOF reading file at offset=" + pos);
             }
@@ -288,9 +312,15 @@ final class TcpConnectionHandler {
             byte[] body = new byte[got];
             buf.flip();
             buf.get(body);
+            long w0 = System.nanoTime();
             FrameCodec.write(client, new Frame.Data(reqId, body));
+            writeNanosTotal += System.nanoTime() - w0;
             pos += got;
             remaining -= got;
+        }
+        if (outReadAndWriteNanos != null && outReadAndWriteNanos.length >= 2) {
+            outReadAndWriteNanos[0] = readNanosTotal;
+            outReadAndWriteNanos[1] = writeNanosTotal;
         }
     }
 

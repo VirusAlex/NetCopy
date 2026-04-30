@@ -419,7 +419,7 @@ public final class TransferEngine implements AutoCloseable {
                 job.peerUrl(), 0L, 0L, 0, 0,
                 currentBps, avgBps,
                 job.createdAt(), job.totalDurationMs(),
-                List.of()
+                List.of(), null
             );
         }
 
@@ -467,13 +467,19 @@ public final class TransferEngine implements AutoCloseable {
             }
         }
 
+        // Per-job metrics snapshot — only available for jobs that have a live puller (the
+        // ChunkMetrics lives on the Puller instance). Stopped/restarted jobs return null here
+        // and the UI hides the per-job Performance tile accordingly.
+        Map<String, Object> metrics = (h != null) ? h.puller.chunkMetrics().snapshot() : null;
+
         return new TransferStatus(
             job.id(), job.state(), job.protocol(),
             job.peerUrl(), manifest.totalBytes(), bytesDoneTotal,
             manifest.totalFiles(), filesDoneTotal,
             currentBps, avgBps,
             job.createdAt(), job.totalDurationMs(),
-            List.copyOf(files)
+            List.copyOf(files),
+            metrics
         );
     }
 
@@ -638,7 +644,10 @@ public final class TransferEngine implements AutoCloseable {
         long avgThroughputBps,
         long createdAt,
         Long totalDurationMs,
-        List<FileStatus> files
+        List<FileStatus> files,
+        /** Per-job timing snapshot (source latency / wire / fsync stats) — {@code null} for
+         *  jobs whose live puller is gone. See {@link dev.netcopy.metrics.ChunkMetrics}. */
+        Map<String, Object> metrics
     ) {}
 
     /**
