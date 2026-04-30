@@ -202,7 +202,14 @@ final class TcpConnectionHandler {
         Path absPath;
         try {
             Path root = resolver.sharedRoot(manifest.rootIdx());
-            absPath = resolver.resolve(root, entry.relPath());
+            // baseSubdir + relPath: relPath in v0.2.5+ manifests is relative to the user's
+            // navigation breadcrumb, not the shared root. Pre-v0.2.5 manifests have an empty
+            // baseSubdir so the join collapses to just relPath — fully backward compatible.
+            String prefix = manifest.baseSubdir();
+            String fullRel = (prefix == null || prefix.isEmpty())
+                ? entry.relPath()
+                : prefix + "/" + entry.relPath();
+            absPath = resolver.resolve(root, fullRel);
         } catch (IndexOutOfBoundsException | SecurityException | IllegalArgumentException e) {
             FrameCodec.write(client, new Frame.Err(req.reqId(), FrameCodec.ERR_INTERNAL,
                 "could not resolve path: " + e.getMessage()));

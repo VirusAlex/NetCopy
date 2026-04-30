@@ -124,7 +124,16 @@ public final class BlobHttpRoutes {
         Path sharedRoot = resolver.sharedRoot(manifest.rootIdx());
         Path absPath;
         try {
-            absPath = resolver.resolve(sharedRoot, entry.relPath());
+            // baseSubdir + relPath: see TcpConnectionHandler for the full rationale —
+            // v0.2.5+ manifests carry the user's source-side navigation prefix here so the
+            // receiver can drop "Media/X.mkv" into "/incoming/X.mkv" instead of the literal
+            // "/incoming/Media/X.mkv". Source side has to glue them back together to find
+            // the file on disk.
+            String prefix = manifest.baseSubdir();
+            String fullRel = (prefix == null || prefix.isEmpty())
+                ? entry.relPath()
+                : prefix + "/" + entry.relPath();
+            absPath = resolver.resolve(sharedRoot, fullRel);
         } catch (SecurityException | IllegalArgumentException ex) {
             // The manifest is internally consistent by construction; if resolution fails here it
             // is either a programming error or a tampered manifest. Either way the safe response

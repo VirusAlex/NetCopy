@@ -71,10 +71,30 @@ public final class ManifestPlanner {
      *         aggregated across {@link Manifest.EntryType#FILE} entries only
      */
     public Manifest plan(int rootIdx, List<String> paths, PlanConfig cfg) {
+        return plan(rootIdx, "", paths, cfg);
+    }
+
+    /**
+     * Variant that takes a {@code baseSubdir} the user has navigated into on the source side.
+     * Seed paths are resolved against {@code sharedRoots[rootIdx] / baseSubdir} and entry
+     * {@code relPath}s are computed relative to that combined directory — so a transfer
+     * initiated from inside {@code /share/Media} drops files into the receiver's incoming
+     * root as {@code file.mkv}, not {@code Media/file.mkv}. The data plane reconstructs
+     * the absolute path on the source as {@code sharedRoot / baseSubdir / relPath}.
+     */
+    public Manifest plan(int rootIdx, String baseSubdir, List<String> paths, PlanConfig cfg) {
         Objects.requireNonNull(paths, "paths");
         Objects.requireNonNull(cfg, "cfg");
 
         Path sharedRoot = resolver.sharedRoot(rootIdx).toAbsolutePath().normalize();
+        Path effectiveRoot = (baseSubdir == null || baseSubdir.isEmpty())
+            ? sharedRoot
+            : resolver.resolve(sharedRoot, baseSubdir).toAbsolutePath().normalize();
+        String normalizedBase = (baseSubdir == null) ? "" : baseSubdir.replace('\\', '/');
+        // Trim leading/trailing slashes so the wire form is always "Media/Series" or "".
+        while (normalizedBase.startsWith("/")) normalizedBase = normalizedBase.substring(1);
+        while (normalizedBase.endsWith("/")) normalizedBase = normalizedBase.substring(0, normalizedBase.length() - 1);
+
         UUID manifestId = UUID.randomUUID();
 
         List<Manifest.Entry> entries = new ArrayList<>();
@@ -85,10 +105,10 @@ public final class ManifestPlanner {
         for (String userPath : paths) {
             Path start;
             try {
-                start = resolver.resolve(sharedRoot, userPath);
+                start = resolver.resolve(effectiveRoot, userPath);
             } catch (RuntimeException e) {
-                log.warn("Skipping seed path '{}' under root {}: {}", userPath, rootIdx,
-                    e.getMessage());
+                log.warn("Skipping seed path '{}' under root {} (base='{}'): {}",
+                    userPath, rootIdx, normalizedBase, e.getMessage());
                 continue;
             }
 
@@ -97,12 +117,13 @@ public final class ManifestPlanner {
                 continue;
             }
 
-            walk(start, sharedRoot, cfg, ids, entries, visitedKeys, totals);
+            walk(start, effectiveRoot, cfg, ids, entries, visitedKeys, totals);
         }
 
         return new Manifest(
             manifestId,
             rootIdx,
+            normalizedBase,
             totals[0],
             (int) totals[1],
             entries

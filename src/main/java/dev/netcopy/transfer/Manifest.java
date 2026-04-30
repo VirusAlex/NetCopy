@@ -41,6 +41,19 @@ import java.util.UUID;
 public record Manifest(
     UUID manifestId,
     int rootIdx,
+    /**
+     * Source-side directory beneath {@code sharedRoots[rootIdx]} that the user navigated
+     * into when picking files. Each {@link Entry#relPath()} is RELATIVE TO this subdir
+     * (not to the shared root). The data plane resolves a chunk request as
+     * {@code sharedRoots[rootIdx] / baseSubdir / entry.relPath()}; the receiver writes to
+     * {@code receiveRoots[targetRootIdx] / targetSubdir / entry.relPath()} — note the
+     * baseSubdir is NOT prepended on the receiver side, which is what makes "navigated
+     * into /share/Media → file lands as /incoming/file.mkv" work as users expect.
+     *
+     * <p>Empty / null when the user picked at root level (legacy & top-level transfers).
+     * Always uses forward slashes regardless of platform.
+     */
+    String baseSubdir,
     long totalBytes,
     int totalFiles,
     List<Entry> entries
@@ -62,7 +75,15 @@ public record Manifest(
         if (totalFiles < 0) {
             throw new IllegalArgumentException("totalFiles must be >= 0, got " + totalFiles);
         }
+        if (baseSubdir == null) baseSubdir = "";
         entries = List.copyOf(entries);
+    }
+
+    /** Backward-compat 5-arg constructor used by tests and pre-v0.2.5 callers. */
+    public Manifest(UUID manifestId, int rootIdx,
+                    long totalBytes, int totalFiles,
+                    List<Entry> entries) {
+        this(manifestId, rootIdx, "", totalBytes, totalFiles, entries);
     }
 
     /**

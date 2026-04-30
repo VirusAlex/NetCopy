@@ -3,6 +3,8 @@ package dev.netcopy.state;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -40,10 +42,20 @@ import java.util.Optional;
  */
 public final class FileSidecarStore implements SidecarStore {
 
+    private static final Logger log = LoggerFactory.getLogger(FileSidecarStore.class);
+
     static final String SIDECAR_SUFFIX = ".netcopy";
     static final String META_FILE = "meta.json";
     static final String BITMAP_FILE = "chunks.bitmap";
     static final String PARTIAL_FILE = "data.partial";
+    /** Per-chunk XXH3-128 digests, fixed size = chunkCount × 16. Zero-filled at create
+     *  time; each {@link #markChunkDone} positional-writes its 16-byte digest at offset
+     *  {@code chunkIdx * 16}. Read by the post-pull verify path to identify which chunks
+     *  have gone bad (e.g. silent disk corruption between pull-time fsync and the full-file
+     *  verify pass) so resume re-pulls only those — not the whole file. */
+    static final String HASHES_FILE = "chunks.hashes";
+    /** XXH3-128 is 128 bits == 16 bytes. */
+    static final int HASH_SIZE = 16;
 
     private final ObjectMapper mapper;
 
@@ -101,7 +113,6 @@ public final class FileSidecarStore implements SidecarStore {
     @Override
     public void markChunkDone(Sidecar s, int chunkIdx, byte[] chunkHash) {
         Objects.requireNonNull(s, "sidecar");
-        // chunkHash is currently advisory; a future task will persist per-chunk hashes.
         Chunk chunk = findChunk(s.meta(), chunkIdx);
         try {
             // Fsync the chunk byte range first so the bitmap never references absent bytes.
@@ -114,8 +125,69 @@ public final class FileSidecarStore implements SidecarStore {
                 "failed to fsync data.partial for chunk " + chunkIdx + " (offset="
                     + chunk.offset() + ", len=" + chunk.len() + ")", e);
         }
+        // Persist the per-chunk XXH3 BEFORE flipping the bitmap bit, so that on crash recovery
+        // a "done" bit always implies a recoverable hash on disk. If chunkHash is null or the
+        // wrong length we still flush the bit (legacy callers, tests) but the hashes file slot
+        // stays as it was — the post-pull selective-re-verify path will then treat it as
+        // "unknown" and fall back to wiping that bit.
+        if (chunkHash != null && chunkHash.length == HASH_SIZE) {
+            Path hashesPath = s.dir().resolve(HASHES_FILE);
+            try (FileChannel ch = FileChannel.open(hashesPath,
+                    StandardOpenOption.WRITE)) {
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(chunkHash);
+                long pos = (long) chunkIdx * HASH_SIZE;
+                int initialPos = buf.position();
+                while (buf.hasRemaining()) {
+                    int written = ch.write(buf, pos + (buf.position() - initialPos));
+                    if (written < 0) break;
+                }
+                ch.force(false);
+            } catch (IOException e) {
+                // Soft-fail: the chunk is genuinely on disk and the bitmap bit will reflect
+                // that. We just lose the ability to selectively re-verify that single chunk
+                // later — the verify-fail path falls back to wiping the whole bitmap.
+                log.warn("failed to persist chunk hash for idx={} ({}): {}",
+                         chunkIdx, hashesPath, e.toString());
+            }
+        }
         s.bitmap().set(chunkIdx);
         s.bitmap().flush();
+    }
+
+    @Override
+    public java.util.Optional<byte[]> chunkHash(Sidecar s, int chunkIdx) {
+        Objects.requireNonNull(s, "sidecar");
+        Path hashesPath = s.dir().resolve(HASHES_FILE);
+        if (!Files.isRegularFile(hashesPath)) {
+            // Sidecars created before v0.2.5 don't have this file. Caller falls back to
+            // wiping the entire bitmap on hash mismatch.
+            return java.util.Optional.empty();
+        }
+        byte[] out = new byte[HASH_SIZE];
+        try (FileChannel ch = FileChannel.open(hashesPath, StandardOpenOption.READ)) {
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(out);
+            long pos = (long) chunkIdx * HASH_SIZE;
+            int initialPos = buf.position();
+            while (buf.hasRemaining()) {
+                int n = ch.read(buf, pos + (buf.position() - initialPos));
+                if (n < 0) break;
+            }
+            if (buf.hasRemaining()) {
+                // Short read — file is truncated or chunkIdx is out of range.
+                return java.util.Optional.empty();
+            }
+        } catch (IOException e) {
+            log.warn("failed to read chunk hash idx={} from {}: {}",
+                     chunkIdx, hashesPath, e.toString());
+            return java.util.Optional.empty();
+        }
+        // All-zero is the "not yet written" sentinel — the file was zero-filled at create time
+        // and only positions whose chunk has completed have non-zero data. Treat it as missing.
+        boolean allZero = true;
+        for (byte b : out) {
+            if (b != 0) { allZero = false; break; }
+        }
+        return allZero ? java.util.Optional.empty() : java.util.Optional.of(out);
     }
 
     @Override
@@ -193,7 +265,21 @@ public final class FileSidecarStore implements SidecarStore {
             throw new UncheckedIOException("failed to create chunks.bitmap " + bitmapPath, e);
         }
 
-        // 4. Open partial channel for writes.
+        // 4. chunks.hashes: zero-filled, size = chunkCount * HASH_SIZE. Per-chunk hashes are
+        //    written positionally as each chunk completes; on full-file hash mismatch the
+        //    puller re-hashes each chunk on disk and compares against this file to clear
+        //    only the bits whose chunk is actually corrupted.
+        Path hashesPath = dir.resolve(HASHES_FILE);
+        try {
+            long hashesSize = (long) plan.size() * HASH_SIZE;
+            try (RandomAccessFile raf = new RandomAccessFile(hashesPath.toFile(), "rw")) {
+                raf.setLength(hashesSize);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("failed to create chunks.hashes " + hashesPath, e);
+        }
+
+        // 5. Open partial channel for writes.
         FileChannel partialChannel = openPartial(partial);
         return new Sidecar(dir, target, partial, partialChannel, bitmap, meta);
     }

@@ -41,9 +41,13 @@ public final class FileFinalizer {
     /** Heap buffer size used when streaming the partial through the verifier. */
     private static final int READ_BUFFER_SIZE = 256 * 1024;
 
-    /** Names of the files inside {@code <target>.netcopy/} — mirrors {@code FileSidecarStore}. */
+    /** Names of the files inside {@code <target>.netcopy/} — mirrors {@code FileSidecarStore}.
+     *  When new sidecar artefacts are introduced this list must be kept in sync, otherwise
+     *  {@link Files#delete(Path)} on the sidecar directory throws DirectoryNotEmptyException. */
     private static final String META_FILE = "meta.json";
     private static final String BITMAP_FILE = "chunks.bitmap";
+    /** Per-chunk XXH3 file added in v0.2.5 for selective re-verify on hash mismatch. */
+    private static final String HASHES_FILE = "chunks.hashes";
 
     private FileFinalizer() {}
 
@@ -117,6 +121,7 @@ public final class FileFinalizer {
         Path dir = sidecar.dir();
         Files.deleteIfExists(dir.resolve(META_FILE));
         Files.deleteIfExists(dir.resolve(BITMAP_FILE));
+        Files.deleteIfExists(dir.resolve(HASHES_FILE));
         // Defense-in-depth: if some other auxiliary file ever appears under the sidecar dir, the
         // directory delete will fail loudly with DirectoryNotEmptyException rather than silently
         // succeeding. That's the desired behaviour — it surfaces a contract drift.

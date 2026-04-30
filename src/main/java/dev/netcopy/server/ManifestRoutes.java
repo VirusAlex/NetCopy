@@ -164,6 +164,15 @@ public final class ManifestRoutes {
             return;
         }
 
+        // Optional v0.2.5+ field: source-side navigation prefix the user is currently viewing.
+        // Files under it become entries with relPath relative to the prefix, not to the shared
+        // root, so the receiver lays them out without the prefix. Empty / missing = root level.
+        String baseSubdir = "";
+        JsonNode baseSubdirNode = root.get("baseSubdir");
+        if (baseSubdirNode != null && baseSubdirNode.isTextual()) {
+            baseSubdir = baseSubdirNode.asText();
+        }
+
         JsonNode pathsNode = root.get("paths");
         if (pathsNode == null || !pathsNode.isArray()) {
             badRequest(ctx, "missing or non-array field: paths");
@@ -186,7 +195,7 @@ public final class ManifestRoutes {
 
         Manifest manifest;
         try {
-            manifest = planner.plan(rootIdx, paths, defaultPlanConfig);
+            manifest = planner.plan(rootIdx, baseSubdir, paths, defaultPlanConfig);
         } catch (RuntimeException ex) {
             log.warn("manifest plan failed for rootIdx={} paths={}: {}",
                 rootIdx, paths, ex.toString());
