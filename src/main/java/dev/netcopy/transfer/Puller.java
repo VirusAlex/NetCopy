@@ -452,9 +452,14 @@ final class Puller {
     private void pullFile(JobState job, Manifest manifest, Manifest.Entry entry,
                           BlobPuller puller, Path targetBase) throws IOException, InterruptedException {
 
-        log.info("job {} pullFile: relPath={} size={} chunks={}",
-                 job.id(), entry.relPath(), entry.size(),
-                 entry.chunks() != null ? entry.chunks().size() : 0);
+        // Per-file trace at DEBUG so a 1k-file transfer doesn't drown INFO logs in
+        // 1k+ "pullFile relPath=..." lines. Job-level lifecycle events (start, pause,
+        // complete) keep INFO level so an operator can scan the log at a glance.
+        if (log.isDebugEnabled()) {
+            log.debug("job {} pullFile: relPath={} size={} chunks={}",
+                      job.id(), entry.relPath(), entry.size(),
+                      entry.chunks() != null ? entry.chunks().size() : 0);
+        }
 
         Path targetAbs = targetBase.resolve(entry.relPath()).normalize();
         Path parent = targetAbs.getParent();
