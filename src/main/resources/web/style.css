@@ -139,6 +139,19 @@ body {
 .status-pill.ok  { color: var(--ok);  border-color: rgba(109, 212, 154, 0.3); }
 .status-pill.bad { color: var(--bad); border-color: rgba(239, 111, 111, 0.3); }
 
+/* Inline error message next to the connect button (v0.4.1+). Truncates with
+   ellipsis at narrow window widths; full text is in the title attribute for
+   hover. */
+.conn-error {
+    color: var(--bad);
+    font-size: 11px;
+    font-family: var(--font-mono);
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 /* ---------- Panels ---------------------------------------------------- */
 
 .panels {
