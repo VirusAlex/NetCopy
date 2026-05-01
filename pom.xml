@@ -6,7 +6,7 @@
 
     <groupId>dev.netcopy</groupId>
     <artifactId>netcopy</artifactId>
-    <version>0.4.0-SNAPSHOT</version>
+    <version>1.0.0-SNAPSHOT</version>
     <packaging>jar</packaging>
 
     <name>NetCopy</name>
@@ -163,6 +163,20 @@
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>dev.netcopy.App</mainClass>
+                                    <!--
+                                        App.versionString() reads
+                                        Class.getPackage().getImplementationVersion(), which is
+                                        sourced from the bundled jar manifest. The shade-plugin
+                                        otherwise drops it; explicitly bake the project version
+                                        in so `netcopy -version` and the UI's version chip
+                                        report the truth on local builds (the release workflow
+                                        rewrites pom version per-tag before this runs, so
+                                        tagged releases pick up the tag's version automatically).
+                                    -->
+                                    <manifestEntries>
+                                        <Implementation-Title>NetCopy</Implementation-Title>
+                                        <Implementation-Version>${project.version}</Implementation-Version>
+                                    </manifestEntries>
                                 </transformer>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>
