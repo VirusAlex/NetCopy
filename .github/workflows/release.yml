@@ -46,7 +46,16 @@ jobs:
             KIND="tag"
             REL_TAG="${TAG}"
             REL_NAME="NetCopy ${VERSION}"
-            DOCKER_TAGS="ghcr.io/${REPO_LC}:${VERSION},ghcr.io/${REPO_LC}:latest"
+            # `:latest` is reserved for stable 1.x+ releases. While we ship 0.x,
+            # `latest` would otherwise track every pre-1.0 tag — confusing for users
+            # who pull `:latest` expecting a stable channel. Match the README claim
+            # ("`latest` — Highest tagged stable release once 1.x ships") AND the
+            # GitHub Release `make_latest` flag at the bottom of this file (same gate).
+            if [[ "${VERSION}" =~ ^0\. ]]; then
+              DOCKER_TAGS="ghcr.io/${REPO_LC}:${VERSION}"
+            else
+              DOCKER_TAGS="ghcr.io/${REPO_LC}:${VERSION},ghcr.io/${REPO_LC}:latest"
+            fi
           else
             VERSION="0.0.0-main-${GITHUB_SHA:0:7}"
             KIND="snapshot"
@@ -98,6 +107,12 @@ jobs:
           context: .
           file: Dockerfile
           push: true
+          # Multi-arch (added v0.4.0): NetCopy is pure-Java so the JVM does
+          # the heavy lifting; the only arch-specific bit is the gosu binary,
+          # which the Dockerfile already selects per-arch with a SHA-pinned
+          # download. ARM users (RPi 4+, Apple Silicon via Docker Desktop,
+          # AWS Graviton) get a working image instead of "exec format error".
+          platforms: linux/amd64,linux/arm64
           tags: ${{ steps.ver.outputs.docker_tags }}
           build-args: |
             JAR_FILE=release/netcopy-${{ steps.ver.outputs.version }}.jar

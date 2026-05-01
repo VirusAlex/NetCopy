@@ -153,7 +153,8 @@ public final class TransferEngine implements AutoCloseable {
             now,
             null,
             null,
-            null
+            null,
+            JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
         );
         jobStore.create(job);
         log.info("engine.start: created job {} (protocol={}, peerUrl={}, tcpPort={})",
@@ -591,7 +592,8 @@ public final class TransferEngine implements AutoCloseable {
             job.conflictPolicy(), job.fileParallelism(), job.chunksPerFile(),
             state,
             job.createdAt(), now, completedAt,
-            job.totalDurationMs(), job.avgThroughputBps()
+            job.totalDurationMs(), job.avgThroughputBps(),
+            JobState.CURRENT_SCHEMA_VERSION  // schemaVersion (v0.4.0+)
         );
     }
 

@@ -16,6 +16,14 @@ import java.util.Locale;
  * <p>{@code direction == OUTBOUND} jobs are not persisted by the puller side.
  * The field is kept in the schema for symmetry with future server-side bookkeeping
  * and for compatibility with the frozen contract in {@code interfaces.md}.
+ *
+ * <h2>Schema versioning</h2>
+ * <p>The {@code schemaVersion} field declares the on-disk format generation. It is
+ * always {@link #CURRENT_SCHEMA_VERSION} for newly-written files. A reader
+ * confronted with a JSON file whose schemaVersion is HIGHER than the reader's
+ * supported version is required to refuse it (the file was written by a future
+ * release that may have changed semantics in incompatible ways). A reader seeing
+ * schemaVersion 0 (the field absent — legacy v0.3.x files) treats it as schema 1.
  */
 public record JobState(
     String id,
@@ -34,8 +42,16 @@ public record JobState(
     long updatedAt,
     Long completedAt,
     Long totalDurationMs,
-    Long avgThroughputBps
+    Long avgThroughputBps,
+    /** On-disk schema generation; see class javadoc. {@link #CURRENT_SCHEMA_VERSION}
+     *  for new writes, 0 if the JSON file came from a pre-schema (≤ v0.3.x) build —
+     *  treated as schema 1 on read. */
+    int schemaVersion
 ) {
+    /** Bump together with any breaking change to the on-disk JSON shape. Readers MUST
+     *  reject files whose {@code schemaVersion > CURRENT_SCHEMA_VERSION}. Bumps in this
+     *  file are accompanied by a migration note in CHANGELOG.md. */
+    public static final int CURRENT_SCHEMA_VERSION = 1;
     // ---- Enum wire format -------------------------------------------------------
     //
     // Each enum below uses @JsonValue + @JsonCreator to serialise/deserialise as
