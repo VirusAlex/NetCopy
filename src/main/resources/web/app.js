@@ -15,6 +15,15 @@ document.addEventListener('alpine:init', () => {
         peerToken: '',
         localOk: false,
         peerOk: false,
+        // Connection lifecycle states for the UI status pill: 'idle' = nothing
+        // attempted yet, 'connecting' = request in flight, 'ok' = success,
+        // 'error' = failed with `localError`/`peerError` populated. Pre-v0.4.1
+        // we only had a boolean and silent failure; "disconnected" displayed
+        // forever even when the token was just plain wrong.
+        localStatus: 'idle',
+        peerStatus: 'idle',
+        localError: null,
+        peerError: null,
         hostname: '',
         // TCP blob ports learned from /api/peer/info on each side. 0 means
         // "TCP server disabled or not yet known"; protocol=tcp transfers
@@ -62,64 +71,91 @@ document.addEventListener('alpine:init', () => {
             this.hostname = window.location.hostname || 'localhost';
         },
 
-        // ---- token management -------------------------------------------
-        applyLocalToken() {
+        // ---- connect local ----------------------------------------------
+        // Symmetric with connectPeer: takes whatever's in the input field,
+        // tries /api/peer/info, surfaces success / failure to the status pill.
+        // Wired to BOTH the "Connect" button and the Enter key in the input.
+        async connectLocal() {
             const t = (this.localTokenInput || '').trim();
             if (!t) {
                 this.localToken = null;
                 this.localOk = false;
+                this.localStatus = 'idle';
+                this.localError = null;
                 this.closeWs();
                 return;
             }
             this.localToken = t;
-            this.checkLocal();
-        },
-
-        async checkLocal() {
-            // /api/health returns ok regardless of token. /api/peer/info is
-            // behind the auth filter and also returns the local TCP port,
-            // which we need later for protocol=tcp transfers initiated from
-            // this side.
+            this.localStatus = 'connecting';
+            this.localError = null;
             try {
                 const r = await fetch('/api/peer/info', {
                     headers: { 'X-NetCopy-Token': this.localToken }
                 });
-                this.localOk = r.ok;
                 if (r.ok) {
                     const info = await r.json();
                     this.localTcpPort = info.tcpPort || 0;
                     this.hostname = info.hostname || this.hostname;
+                    this.localOk = true;
+                    this.localStatus = 'ok';
                     this.openWs();
                     document.dispatchEvent(new CustomEvent('netcopy:local-ready'));
+                } else {
+                    this.localOk = false;
+                    this.localStatus = 'error';
+                    this.localError = describeHttpFailure(r);
+                    this.closeWs();
                 }
-            } catch (_) {
+            } catch (e) {
                 this.localOk = false;
+                this.localStatus = 'error';
+                this.localError = describeNetworkFailure(e);
+                this.closeWs();
             }
         },
 
+        // Legacy alias — older code paths may still refer to applyLocalToken /
+        // checkLocal. Both forward to the new combined entry point.
+        applyLocalToken() { return this.connectLocal(); },
+        checkLocal() { return this.connectLocal(); },
+
         async connectPeer() {
-            if (!this.peerUrl || !this.peerToken) {
+            const url = (this.peerUrl || '').trim();
+            const tok = (this.peerToken || '').trim();
+            if (!url || !tok) {
                 this.peerOk = false;
+                this.peerStatus = 'idle';
+                this.peerError = (!url && !tok)
+                    ? null
+                    : (!url ? 'peer URL required' : 'peer token required');
                 this.closePeerWs();
                 return;
             }
             localStorage.setItem('netcopy.peerUrl', this.peerUrl);
+            this.peerStatus = 'connecting';
+            this.peerError = null;
             try {
                 const r = await fetch(this.normalisedPeerUrl() + '/api/peer/info', {
-                    headers: { 'X-NetCopy-Token': this.peerToken }
+                    headers: { 'X-NetCopy-Token': tok }
                 });
-                this.peerOk = r.ok;
                 if (r.ok) {
                     const info = await r.json();
                     this.peerTcpPort = info.tcpPort || 0;
                     this.peerHostname = info.hostname || null;
+                    this.peerOk = true;
+                    this.peerStatus = 'ok';
                     this.openPeerWs();
                     document.dispatchEvent(new CustomEvent('netcopy:peer-ready'));
                 } else {
+                    this.peerOk = false;
+                    this.peerStatus = 'error';
+                    this.peerError = describeHttpFailure(r);
                     this.closePeerWs();
                 }
-            } catch (_) {
+            } catch (e) {
                 this.peerOk = false;
+                this.peerStatus = 'error';
+                this.peerError = describeNetworkFailure(e);
                 this.closePeerWs();
             }
         },
@@ -723,6 +759,40 @@ function fmtStats(s) {
     return 'p50: ' + formatMs(s.p50Ms) +
            ' · p95: ' + formatMs(s.p95Ms) +
            ' · max: ' + formatMs(s.maxMs);
+}
+
+/**
+ * Maps a non-2xx Response to a short, human-friendly message for the status
+ * pill / error text. Tries to be specific where it matters (401 = token,
+ * 404 = URL points at the wrong server, 5xx = peer broken).
+ */
+function describeHttpFailure(resp) {
+    if (!resp) return 'request failed';
+    const code = resp.status;
+    if (code === 401) return '401 — invalid token';
+    if (code === 403) return '403 — forbidden';
+    if (code === 404) return '404 — endpoint not found (check URL points at NetCopy)';
+    if (code >= 500) return code + ' — peer server error';
+    return code + ' — ' + (resp.statusText || 'request failed');
+}
+
+/**
+ * Maps a fetch-rejection error (TypeError, AbortError, etc.) to a short
+ * message. Browsers don't surface concrete TCP-level reasons (security
+ * boundary), so we have to be vague — the message merely tells the user
+ * "something below the HTTP layer broke". Most often it's CORS, an
+ * unreachable host, or a wrong protocol (http vs https).
+ */
+function describeNetworkFailure(e) {
+    const msg = (e && e.message) ? e.message : String(e);
+    // The browser-spec lie: every fetch failure surfaces as "Failed to fetch"
+    // / "Load failed" / "NetworkError" without further detail, regardless of
+    // whether the host is unreachable, refused, CORS-blocked, or used the
+    // wrong scheme. Translate to a hint covering the common causes.
+    if (/failed to fetch|load failed|networkerror/i.test(msg)) {
+        return 'unreachable (host down, wrong port, or http/https mismatch)';
+    }
+    return msg;
 }
 
 /**

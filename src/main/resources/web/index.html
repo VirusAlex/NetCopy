@@ -40,10 +40,22 @@
                autocomplete="off" spellcheck="false"
                placeholder="paste token from server stdout"
                x-model="$store.app.localTokenInput"
-               @change="$store.app.applyLocalToken()">
+               @keyup.enter="$store.app.connectLocal()">
+        <button class="btn primary"
+                @click="$store.app.connectLocal()"
+                :disabled="$store.app.localStatus === 'connecting'"
+                x-text="$store.app.localStatus === 'connecting' ? '…' : 'Connect'"></button>
         <span class="status-pill"
-              :class="$store.app.localOk ? 'ok' : 'bad'"
-              x-text="$store.app.localOk ? 'connected' : 'disconnected'"></span>
+              :class="{ ok: $store.app.localStatus === 'ok',
+                        bad: $store.app.localStatus === 'error' }"
+              x-text="$store.app.localStatus === 'connecting' ? 'connecting…'
+                   : $store.app.localStatus === 'ok' ? 'connected'
+                   : $store.app.localStatus === 'error' ? 'error'
+                   : 'disconnected'"></span>
+        <span class="conn-error"
+              x-show="$store.app.localError"
+              x-text="$store.app.localError"
+              :title="$store.app.localError"></span>
     </div>
 
     <div class="topbar-section">
@@ -51,17 +63,30 @@
         <input type="text"
                class="text-input"
                placeholder="http://host:7777"
-               x-model="$store.app.peerUrl">
+               x-model="$store.app.peerUrl"
+               @keyup.enter="$store.app.connectPeer()">
         <label class="field-label">Peer token</label>
         <input type="text"
                class="text-input mono"
                autocomplete="off" spellcheck="false"
                placeholder="peer token"
-               x-model="$store.app.peerToken">
-        <button class="btn primary" @click="$store.app.connectPeer()">Connect peer</button>
+               x-model="$store.app.peerToken"
+               @keyup.enter="$store.app.connectPeer()">
+        <button class="btn primary"
+                @click="$store.app.connectPeer()"
+                :disabled="$store.app.peerStatus === 'connecting'"
+                x-text="$store.app.peerStatus === 'connecting' ? '…' : 'Connect peer'"></button>
         <span class="status-pill"
-              :class="$store.app.peerOk ? 'ok' : 'bad'"
-              x-text="$store.app.peerOk ? 'peer ok' : 'no peer'"></span>
+              :class="{ ok: $store.app.peerStatus === 'ok',
+                        bad: $store.app.peerStatus === 'error' }"
+              x-text="$store.app.peerStatus === 'connecting' ? 'connecting…'
+                   : $store.app.peerStatus === 'ok' ? 'peer ok'
+                   : $store.app.peerStatus === 'error' ? 'error'
+                   : 'no peer'"></span>
+        <span class="conn-error"
+              x-show="$store.app.peerError"
+              x-text="$store.app.peerError"
+              :title="$store.app.peerError"></span>
     </div>
 </header>
 
