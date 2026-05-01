@@ -26,6 +26,13 @@
 <header class="topbar">
     <div class="brand">
         <span class="brand-mark">NetCopy</span>
+        <!-- Version chip: populated from /api/peer/info on a successful local
+             Connect. Hidden until then so first-load doesn't show a misleading
+             "v?". Hover-title carries the same value for narrow viewports. -->
+        <span class="version-pill"
+              x-show="$store.app.localVersion"
+              x-text="'v' + ($store.app.localVersion || '')"
+              :title="'NetCopy v' + ($store.app.localVersion || '?') + ' (local)'"></span>
         <span class="hostname" x-text="$store.app.hostname || 'localhost'"></span>
     </div>
 
@@ -82,7 +89,18 @@
               x-text="$store.app.peerStatus === 'connecting' ? 'connecting…'
                    : $store.app.peerStatus === 'ok' ? 'peer ok'
                    : $store.app.peerStatus === 'error' ? 'error'
-                   : 'no peer'"></span>
+                   : 'no peer'"
+              :title="$store.app.peerStatus === 'ok'
+                  ? ('NetCopy v' + ($store.app.peerVersion || '?')
+                     + ' on ' + ($store.app.peerHostname || '?'))
+                  : ''"></span>
+        <!-- Peer version pill mirrors the local one in the brand area, but
+             only shows once Connect peer succeeds. Mismatch (peer running an
+             older / newer build) is the most useful thing this surfaces. -->
+        <span class="version-pill"
+              x-show="$store.app.peerVersion"
+              x-text="'v' + ($store.app.peerVersion || '')"
+              :title="'NetCopy v' + ($store.app.peerVersion || '?') + ' (peer)'"></span>
         <span class="conn-error"
               x-show="$store.app.peerError"
               x-text="$store.app.peerError"

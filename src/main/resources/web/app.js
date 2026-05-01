@@ -31,6 +31,11 @@ document.addEventListener('alpine:init', () => {
         localTcpPort: 0,
         peerTcpPort: 0,
         peerHostname: null,
+        // NetCopy version reported by each side's /api/peer/info. Populated
+        // on successful Connect; null until then. Helpful for "is the peer
+        // running the same build as me" sanity checks during a release.
+        localVersion: null,
+        peerVersion: null,
 
         // ---- transfers + ws ---------------------------------------------
         transfers: [],          // [{ id, host, state, protocol, bytesDone, totalBytes, ... }]
@@ -96,6 +101,7 @@ document.addEventListener('alpine:init', () => {
                     const info = await r.json();
                     this.localTcpPort = info.tcpPort || 0;
                     this.hostname = info.hostname || this.hostname;
+                    this.localVersion = info.version || null;
                     this.localOk = true;
                     this.localStatus = 'ok';
                     this.openWs();
@@ -142,6 +148,7 @@ document.addEventListener('alpine:init', () => {
                     const info = await r.json();
                     this.peerTcpPort = info.tcpPort || 0;
                     this.peerHostname = info.hostname || null;
+                    this.peerVersion = info.version || null;
                     this.peerOk = true;
                     this.peerStatus = 'ok';
                     this.openPeerWs();
