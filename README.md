@@ -303,8 +303,8 @@ Two distribution channels, both populated by the same release workflow:
 
 | Tag | When updated |
 |---|---|
-| `latest` | Highest tagged stable release (`vX.Y.Z`), once 1.x ships. |
-| `<version>` (e.g. `0.3.2`) | Pinned to that tag, never overwritten. |
+| `latest` | Highest tagged stable release (`vX.Y.Z`); excludes `0.x` pre-1.0 line. |
+| `<version>` (e.g. `1.0.0`) | Pinned to that tag, never overwritten. |
 | `main` | Rolling — overwritten by every push to `main`. Pre-release. |
 
 **Plain jars** on
