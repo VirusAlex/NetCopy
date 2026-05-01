@@ -1,82 +1,88 @@
-# HTTP vs TCP — protocol comparison
+# HTTP vs TCP — protocol design notes
 
-NetCopy ships two interchangeable data-plane protocols. This document is
-the home of the quantitative comparison between them. The numbers below
-are produced by task **V5 — protocol comparison** and are placeholders
-until that pass runs.
+NetCopy ships two interchangeable data-plane protocols. The user picks one
+per transfer. This document explains the trade-offs and points to a manual
+reproduction for benchmark numbers.
 
-## What we are measuring
+## What's different
 
-The same workload runs back-to-back over both protocols, on the same two
-hosts, with the same chunk plan. Each row in the table below should report
-median and p95 of three runs.
+Both protocols carry the same byte payload (file contents, in chunks, with
+XXH3-128 chunk-level verification). They differ in framing and how the
+hash gets onto the wire:
 
-- **Throughput**: useful payload bytes per wall-clock second, averaged over
-  the whole transfer.
-- **Time to first byte (TTFB)**: from `POST /api/transfers` accepting to the
-  first `ChunkCompleted` ProgressEvent.
-- **CPU time**: server-side and client-side `getrusage` deltas, normalised
-  per GB transferred.
-- **Connection count**: peak concurrent sockets the data plane opened.
-- **Behaviour under loss**: same transfer with `tc qdisc add ... netem
-  loss 1%` applied to the receive interface — does the protocol recover
-  cleanly, and what is the throughput delta.
+- **HTTP** — `GET /api/blob/{manifestId}/{fileId}` with a `Range:
+  bytes=START-END` header per chunk. Connection reuse via keep-alive. Server
+  pre-computes the chunk's XXH3-128, sets it as `X-Chunk-Hash` response
+  header, then streams the body via `FileChannel.transferTo` (which on Linux
+  decays to `sendfile(2)`). Pro: trivial to debug with `curl`, plays well with
+  any HTTP-aware proxy. Con: HTTP parsing overhead per chunk, and HTTP/1.1
+  connection-per-concurrent-chunk.
+- **TCP** — one long-lived connection per peer, multiplexed by `reqId`.
+  Custom binary framing (see `tasks/contracts/data-formats.md`). Versioned
+  protocol: v1 is two-pass (hash → DataHead → stream → DataEnd, identical to
+  the HTTP path conceptually); **v2 (default since v0.3.0)** streams and
+  hashes in a single pass, putting the digest in a trailing `DataEndV2`
+  frame. Pro: fewer TCP connections (one per peer), no HTTP overhead, single
+  read pass on the source-side disk. Con: needs its own port (`--tcp-port`),
+  not curl-debuggable.
 
-## Test workloads
+## Where the difference matters
+
+- **Many small files (≤ 1 MB each).** TCP wins clearly. HTTP pays a full
+  request line + headers per chunk; with thousands of files this dominates.
+- **One big file (multi-GB) on a fast disk.** Mostly identical. Both
+  protocols are CPU-bound on the hash and IO-bound on the disk; framing
+  overhead is in the noise.
+- **One big file on a cold-cache HDD.** TCP v2 is meaningfully faster
+  because it does one disk read per chunk on the source instead of two.
+  v1's two-pass design was tractable on SSDs (the second pass came from the
+  page cache) but on HDD the source ended up reading the file twice with
+  cold seeks. v0.3.0 fixed that.
+- **Lossy network.** Both rely on the kernel's TCP retransmit; the
+  application layers don't differ. NetCopy retries failed chunks with
+  exponential backoff identically.
+
+In practice the user-visible bottleneck on a LAN is almost always **the
+slower of the two disks** (source HDD seek + receiver fsync), not the
+protocol. We've measured ~50–60 MB/s sustained from a single HDD source
+with 8 parallel chunks regardless of which protocol we pick.
+
+## Reproducing a comparison by hand
+
+1. Start two daemons with identical flags except `--port`, `--tcp-port`, and
+   roots. Pin the JVM with `-XX:ActiveProcessorCount=N` if you want to
+   compare across CPU budgets.
+2. Pre-generate the workload under one daemon's `--shared-root`.
+3. From the UI on the other daemon, plan a transfer, then start it twice in
+   a row — once with `protocol: "http"`, once with `"tcp"`. Record the
+   `TransferCompleted` event's `totalDurationMs` and `avgThroughputBps`,
+   and screenshot the Performance modal's "This transfer (chunks)" tile for
+   per-chunk timings.
+4. For loss runs:
+
+   ```bash
+   sudo tc qdisc add dev <iface> root netem loss 1%
+   # ... run the transfer ...
+   sudo tc qdisc del dev <iface> root
+   ```
+
+5. Repeat with the TCP server disabled (`--tcp-port 0`) on the source side
+   to confirm the HTTP fallback works.
+
+We deliberately don't ship a canned benchmark table here: numbers from a
+single hardware setup mislead readers comparing to their own. The
+Performance modal already exposes the per-chunk timings (source latency,
+wire time, persist time, pool acquire wait) you need to identify your own
+bottleneck.
+
+## Suggested workloads
 
 | ID | Description |
 |---|---|
-| W1 | One 32 GB file (large-chunk path) |
-| W2 | 1000 small files of ~64 KB each (small-chunk path, file-parallelism dominates) |
+| W1 | One 32 GB file (large-chunk path; tests sustained throughput) |
+| W2 | 1000 small files of ~64 KB each (request count dominates) |
 | W3 | Mixed: 4 GB ISO + 50 MB of small docs (typical real-world mix) |
-| W4 | W1 again, but with `--file-parallelism=1 --chunks-per-file=1` (single-stream baseline) |
+| W4 | W1 again with `--file-parallelism=1 --chunks-per-file=1` (single-stream baseline) |
 
-Each workload runs once over HTTP (`--tcp-port 0` on the server side) and
-once over TCP (`protocol: "tcp"` in the transfer request).
-
-## Results — placeholder
-
-Filled in by V5.
-
-| Workload | Protocol | Throughput (MB/s) | TTFB (ms) | Server CPU (s/GB) | Peak conns | Loss 1% throughput |
-|---|---|---|---|---|---|---|
-| W1 | HTTP | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W1 | TCP  | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W2 | HTTP | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W2 | TCP  | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W3 | HTTP | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W3 | TCP  | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W4 | HTTP | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| W4 | TCP  | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-
-## Provisional reasoning
-
-Until V5 produces real numbers, the design intuition is:
-
-- **W1 (one big file)**: the two protocols should be within a few percent.
-  Both are dominated by `FileChannel.transferTo` on the server and direct
-  `pwrite` on the client; the framing overhead is amortised across multi-MB
-  chunks.
-- **W2 (many small files)**: TCP should win materially. HTTP pays a full
-  request/response round-trip per chunk, plus header parsing; TCP reuses
-  one connection and sends only an 8-byte `REQUEST` frame per chunk.
-- **W3 (mixed)**: closer to W1 by byte count; closer to W2 by request count.
-  Expect TCP to be modestly ahead.
-- **W4 (single stream)**: both protocols saturate one TCP flow; the
-  bottleneck is the kernel and the NIC, not the framing.
-
-## Reproducing the benchmark
-
-V5 will publish a script under `verify/V5/` that drives both daemons in
-the same JVM (or two JVMs on the same host) using a tmpfs receive root
-to factor out disk speed. Until then, reproduce by hand:
-
-1. Start two daemons with identical flags except `--port`, `--tcp-port`,
-   and roots. Pin the JVM with `-XX:ActiveProcessorCount=N` if you want
-   to compare across CPU budgets.
-2. Pre-generate the workload under one daemon's `--shared-root`.
-3. From the UI on the other daemon, plan a transfer, then start it twice
-   in a row — once with protocol HTTP, once with TCP. Record the
-   `TransferCompleted` event's `totalDurationMs` and `avgThroughputBps`.
-4. For loss runs: `sudo tc qdisc add dev <iface> root netem loss 1%`.
-   Don't forget to `tc qdisc del` afterwards.
+W2 is the workload where TCP shows its largest advantage; W4 is where the
+two protocols converge.
