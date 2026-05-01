@@ -87,6 +87,22 @@
                 </span>
             </template>
         </div>
+        <!--
+            Inline filter (v0.4.1+). Substring match against the current view
+            only — does not recurse. Esc clears, × button clears. Filter text
+            resets on directory navigation; sort prefs persist.
+        -->
+        <div class="panel-filter">
+            <input type="text"
+                   class="text-input grow"
+                   placeholder="Filter (substring match)…"
+                   x-model.debounce.150ms="local.filterText"
+                   @keyup.escape="local.clearFilter()">
+            <button class="btn ghost small"
+                    x-show="local.filterText"
+                    @click="local.clearFilter()"
+                    title="Clear filter (Esc)">×</button>
+        </div>
         <div class="filelist" :class="{ 'is-loading': local.loading }">
             <div class="filelist-head">
                 <span class="col-check">
@@ -94,9 +110,18 @@
                            :checked="local.allSelected()"
                            @change="local.toggleAll($event.target.checked)">
                 </span>
-                <span class="col-name">Name</span>
-                <span class="col-size">Size</span>
-                <span class="col-mtime">Modified</span>
+                <span class="col-name col-sortable"
+                      :class="{ 'col-sorted': local.sortBy === 'name' }"
+                      @click="local.setSort('name')"
+                      title="Sort by name">Name<span x-text="local.sortIndicator('name')"></span></span>
+                <span class="col-size col-sortable"
+                      :class="{ 'col-sorted': local.sortBy === 'size' }"
+                      @click="local.setSort('size')"
+                      title="Sort by size">Size<span x-text="local.sortIndicator('size')"></span></span>
+                <span class="col-mtime col-sortable"
+                      :class="{ 'col-sorted': local.sortBy === 'mtime' }"
+                      @click="local.setSort('mtime')"
+                      title="Sort by modification time">Modified<span x-text="local.sortIndicator('mtime')"></span></span>
             </div>
             <div class="filelist-body">
                 <div class="filerow"
@@ -107,7 +132,7 @@
                     <span class="col-size"></span>
                     <span class="col-mtime"></span>
                 </div>
-                <template x-for="e in local.entries" :key="e.name">
+                <template x-for="e in local.displayEntries()" :key="e.type + ':' + e.name">
                     <div class="filerow"
                          :class="{
                              'is-dir': e.type === 'dir',
@@ -129,8 +154,8 @@
                     </div>
                 </template>
                 <div class="filelist-empty"
-                     x-show="!local.loading && local.entries.length === 0">
-                    <span x-text="local.error || 'empty'"></span>
+                     x-show="!local.loading && local.displayEntries().length === 0">
+                    <span x-text="local.error || (local.filterText ? 'no matches' : 'empty')"></span>
                 </div>
             </div>
         </div>
@@ -195,6 +220,18 @@
                 </span>
             </template>
         </div>
+        <!-- Mirrors the local-panel filter row. -->
+        <div class="panel-filter">
+            <input type="text"
+                   class="text-input grow"
+                   placeholder="Filter (substring match)…"
+                   x-model.debounce.150ms="peer.filterText"
+                   @keyup.escape="peer.clearFilter()">
+            <button class="btn ghost small"
+                    x-show="peer.filterText"
+                    @click="peer.clearFilter()"
+                    title="Clear filter (Esc)">×</button>
+        </div>
         <div class="filelist" :class="{ 'is-loading': peer.loading }">
             <div class="filelist-head">
                 <span class="col-check">
@@ -202,9 +239,18 @@
                            :checked="peer.allSelected()"
                            @change="peer.toggleAll($event.target.checked)">
                 </span>
-                <span class="col-name">Name</span>
-                <span class="col-size">Size</span>
-                <span class="col-mtime">Modified</span>
+                <span class="col-name col-sortable"
+                      :class="{ 'col-sorted': peer.sortBy === 'name' }"
+                      @click="peer.setSort('name')"
+                      title="Sort by name">Name<span x-text="peer.sortIndicator('name')"></span></span>
+                <span class="col-size col-sortable"
+                      :class="{ 'col-sorted': peer.sortBy === 'size' }"
+                      @click="peer.setSort('size')"
+                      title="Sort by size">Size<span x-text="peer.sortIndicator('size')"></span></span>
+                <span class="col-mtime col-sortable"
+                      :class="{ 'col-sorted': peer.sortBy === 'mtime' }"
+                      @click="peer.setSort('mtime')"
+                      title="Sort by modification time">Modified<span x-text="peer.sortIndicator('mtime')"></span></span>
             </div>
             <div class="filelist-body">
                 <div class="filerow"
@@ -215,7 +261,7 @@
                     <span class="col-size"></span>
                     <span class="col-mtime"></span>
                 </div>
-                <template x-for="e in peer.entries" :key="e.name">
+                <template x-for="e in peer.displayEntries()" :key="e.type + ':' + e.name">
                     <div class="filerow"
                          :class="{
                              'is-dir': e.type === 'dir',
@@ -237,8 +283,8 @@
                     </div>
                 </template>
                 <div class="filelist-empty"
-                     x-show="!peer.loading && peer.entries.length === 0">
-                    <span x-text="peer.error || 'no peer / empty'"></span>
+                     x-show="!peer.loading && peer.displayEntries().length === 0">
+                    <span x-text="peer.error || (peer.filterText ? 'no matches' : 'no peer / empty')"></span>
                 </div>
             </div>
         </div>
