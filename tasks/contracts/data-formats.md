@@ -1,8 +1,8 @@
-# Data formats — JSON-схемы
+# Data formats — JSON schemas
 
-Все REST-payload-ы и persisted JSON-файлы используют эти структуры. Изменения требуют согласования с тимлидом.
+All REST payloads and persisted JSON files use these shapes. Changes require maintainer review.
 
-> **Note for v0.4.0+:** persisted state files (`<state-dir>/jobs/*.json` и
+> **Note for v0.4.0+:** persisted state files (`<state-dir>/jobs/*.json` and
 > `<file>.netcopy/meta.json`) carry a `schemaVersion` field. Readers MUST refuse
 > any file with `schemaVersion > CURRENT_SCHEMA_VERSION` to avoid
 > mis-interpreting a future format. Pre-v0.4.0 files have no field — Jackson
@@ -53,7 +53,7 @@ Response (`Manifest`):
 }
 ```
 
-`type ∈ {"file", "dir", "symlink"}`. Только `file` имеет `size`/`mtime`/`chunks`. Только `symlink` имеет `target`.
+`type ∈ {"file", "dir", "symlink"}`. Only `file` carries `size` / `mtime` / `chunks`. Only `symlink` carries `target`.
 
 ---
 
@@ -253,8 +253,8 @@ Written exactly once on sidecar creation with `CREATE_NEW + force(true)`.
 
 ## Sidecar — `<file>.netcopy/chunks.bitmap`
 
-Binary. `chunkCount` бит, padded до байта. Bit i = 1 если chunk[i] завершён и
-его XXH3-128 hash проверен.
+Binary. `chunkCount` bits, padded up to a whole byte. Bit `i` is `1` once
+chunk `i` has been written, fsynced, and its XXH3-128 hash verified.
 
 Updated in place via positional `FileChannel.write(buf, 0)`. The bitmap is
 idempotent — a torn write at most loses bits, causing those chunks to be
@@ -290,7 +290,7 @@ workers. After all chunks are verified and the full-file SHA-256 check passes,
 
 ---
 
-## WebSocket — клиент → сервер
+## WebSocket — client → server
 
 ```json
 { "type": "Subscribe", "transferId": "uuid" }
@@ -299,13 +299,13 @@ workers. After all chunks are verified and the full-file SHA-256 check passes,
 { "type": "UnsubscribeAll" }
 ```
 
-`Subscribe` без `transferId` — wildcard: клиент получает события всех transfer-ов
-на этом сервере. Cap (v0.4.0+): 256 различных подписок на сессию.
+`Subscribe` without `transferId` is a wildcard: the client receives events for
+every transfer on this server. Cap (v0.4.0+): 256 distinct subscriptions per session.
 
-## WebSocket — сервер → клиент (`ProgressEvent`)
+## WebSocket — server → client (`ProgressEvent`)
 
-Дискриминатор — `type`. Все события включают `transferId` (или `null` для
-"глобальных") и `timestamp`.
+Discriminator: `type`. Every event carries `transferId` (or `null` for global
+events) and `timestamp`.
 
 ```json
 { "type": "TransferRegistered", "transferId": "...", "timestamp": ...,
@@ -356,7 +356,7 @@ every 200 ms.
 
 ## TCP wire — Frame layout
 
-Каждый frame: `[4 байта BE length:u32][1 байт type:u8][payload bytes...]` — `length` — длина payload (без header-а).
+Each frame: `[4 bytes BE length:u32][1 byte type:u8][payload bytes...]` — `length` is the payload size (header bytes excluded).
 
 | Type | Name | Payload layout |
 |---|---|---|
@@ -370,18 +370,19 @@ every 200 ms.
 | 0x08 | BYE | (no payload) |
 | 0x09 | DATA_END_V2 | `reqId:u32` `xxh3:bytes(16)` |
 
-Все строки — UTF-8. Все длины — Big-Endian. UUID — 16 байт raw (8 байт MSB BE + 8 байт LSB BE).
+All strings are UTF-8. All length fields are big-endian. UUID is 16 raw bytes
+(8 bytes MSB BE + 8 bytes LSB BE).
 
 Max payload size:
-- HELLO/HELLO_OK/REQUEST/DATA_HEAD/DATA_END/DATA_END_V2/ERR/BYE: 64 KB
-- DATA: до 1 MB (рекомендуется 256 KB чанки внутри одного REQUEST)
+- HELLO / HELLO_OK / REQUEST / DATA_HEAD / DATA_END / DATA_END_V2 / ERR / BYE: 64 KB
+- DATA: up to 1 MB (256 KB chunks within one REQUEST is the typical sizing)
 
-Если frame превышает лимит — closing connection с ERR_BAD_REQUEST.
+A frame exceeding its limit closes the connection with ERR_BAD_REQUEST.
 
-Codes для ERR:
+ERR codes:
 - 1001 ERR_INCOMPATIBLE_VERSION
 - 1002 ERR_UNAUTHORIZED
-- 1010 ERR_NOT_FOUND (manifest или file нет)
+- 1010 ERR_NOT_FOUND (manifest or file absent)
 - 1020 ERR_BAD_REQUEST (out-of-range offset, etc.)
 - 1500 ERR_INTERNAL
 

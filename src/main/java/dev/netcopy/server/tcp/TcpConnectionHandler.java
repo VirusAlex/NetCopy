@@ -25,17 +25,18 @@ import java.util.function.Function;
  *
  * <p>Conversation:
  * <ol>
- *   <li>Read first frame, expect {@link Frame.Hello}. Validate {@code protoVer == 1} and the
- *       token via {@link TokenGate#matches(String)}. On failure: write {@link Frame.Err} with
- *       {@link FrameCodec#ERR_INCOMPATIBLE_VERSION} or {@link FrameCodec#ERR_UNAUTHORIZED} and
- *       close the connection.</li>
- *   <li>Reply with {@link Frame.HelloOk}.</li>
+ *   <li>Read first frame, expect {@link Frame.Hello}. Reject {@code protoVer < 1} with
+ *       {@link FrameCodec#ERR_INCOMPATIBLE_VERSION}; validate the token via
+ *       {@link TokenGate#matches(String)}, reject mismatch with
+ *       {@link FrameCodec#ERR_UNAUTHORIZED}. The negotiated version is
+ *       {@code min(client.protoVer, SERVER_PROTO_VER)} and reported back in
+ *       {@link Frame.HelloOk} so the client knows which trailer format to expect.</li>
  *   <li>Loop:
  *     <ul>
  *       <li>{@link Frame.Bye} or EOF — close gracefully.</li>
  *       <li>{@link Frame.Request} — resolve {@code manifestId} → {@link Manifest},
- *           {@code fileId} → entry, validate {@code offset}/{@code length}, hash the byte range,
- *           emit {@link Frame.DataHead} → N × {@link Frame.Data} → {@link Frame.DataEnd}.
+ *           {@code fileId} → entry, validate {@code offset}/{@code length}, then stream the byte
+ *           range using whichever variant the negotiated version selects (see below).
  *           Errors map to {@link FrameCodec#ERR_NOT_FOUND}/{@link FrameCodec#ERR_BAD_REQUEST}/
  *           {@link FrameCodec#ERR_INTERNAL}.</li>
  *       <li>Anything else — {@link Frame.Err} with {@link FrameCodec#ERR_BAD_REQUEST} and
@@ -44,14 +45,21 @@ import java.util.function.Function;
  *   </li>
  * </ol>
  *
- * <p>Hashing+streaming strategy: the byte range is read from disk in {@value #DATA_CHUNK_BYTES}
- * chunks; each chunk is fed into a streaming {@link Xxh3Hasher} (one full pass through the
- * bytes) to compute the canonical xxh3-128 of the range. Once the digest is known we write the
- * {@link Frame.DataHead}, then we re-read the range and ship it as a sequence of
- * {@link Frame.Data} frames followed by a single {@link Frame.DataEnd}. Two passes is the price
- * of placing the hash <em>before</em> the data on the wire — the alternative (buffering the
- * whole range in memory) would not scale to multi-GB files. The OS page cache absorbs the
- * second read for any range that fits in RAM.
+ * <h2>Hashing + streaming variants</h2>
+ *
+ * <p><strong>v2 (default since v0.3.0)</strong> — single-pass. The byte range is read once in
+ * {@value #DATA_CHUNK_BYTES} chunks; every chunk is simultaneously written to the wire and
+ * fed through a streaming {@link Xxh3Hasher}. {@link Frame.DataHead} goes out first with an
+ * all-zero sentinel {@code xxh3} (the receiver ignores it on v2), DATA frames carry the body,
+ * and the real digest arrives in a trailing {@link Frame.DataEndV2}. One pass over the bytes
+ * — meaningful on cold-cache HDDs where the v1 second read paid full seek cost.
+ *
+ * <p><strong>v1 (legacy)</strong> — two passes. Read the range once into a streaming
+ * {@link Xxh3Hasher} to compute the digest; write {@link Frame.DataHead} carrying the digest;
+ * re-read the same range (typically from page cache) and ship it as a sequence of
+ * {@link Frame.Data} frames followed by {@link Frame.DataEnd}. Hash-before-body is wire-
+ * compatible with simpler clients but doubles disk read load on the source. Selected
+ * automatically when the client speaks v1 — old clients keep working.
  */
 final class TcpConnectionHandler {
 
